@@ -6,7 +6,7 @@ Marrow v0.1 is a single-process numeric gauge store backed only by an S3-compati
 
 Minimal durable vertical slice, pinned to Blood 0.0.27. CLI supports a write batch, durable MRW1 block + commit, same-body replay, different-body conflict, raw range query, label filtering, and deterministic row ordering. CLI invocations recover remote commit pages before proceeding. The long-running HTTP service recovers once at startup, gates traffic on readiness, and updates its in-memory catalog after durable commits. No local telemetry state.
 
-HTTP surface: `GET /ready`, `POST /v1/write`, and `POST /v1/query` (raw operation only). Request bodies are capped at 8 MiB. Storage failures leave service unready until recovery succeeds. Aggregates, full failure-injection matrix, 10M acceptance run, and broad S3/TLS support remain deferred. This is an evaluation prototype, not production-ready. SigV4 uses Blood `std.crypto` SHA-256/HMAC, which is unaudited; use only with synthetic data in trusted lab.
+HTTP surface: `GET /ready`, `POST /v1/write`, and `POST /v1/query` (raw operation only). Request bodies are capped at 8 MiB. Transient storage failures leave service unready until recovery succeeds; detected committed-data corruption keeps process unready. Aggregates, full failure-injection matrix, 10M acceptance run, and broad S3/TLS support remain deferred. This is an evaluation prototype, not production-ready. SigV4 uses Blood `std.crypto` SHA-256/HMAC, which is unaudited; use only with synthetic data in trusted lab.
 
 ## Local MinIO run
 

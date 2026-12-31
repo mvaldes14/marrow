@@ -7,6 +7,7 @@ pub struct RuntimeState {
     prefix: str
     catalog: Option<marrow.catalog.Catalog>
     ready: bool
+    integrity_failed: bool
 }
 
 pub fn new_state(move config: marrow.s3.Config, move prefix: str) -> std.sync.Shared<std.sync.Mutex<RuntimeState>> {
@@ -15,12 +16,14 @@ pub fn new_state(move config: marrow.s3.Config, move prefix: str) -> std.sync.Sh
         prefix
         catalog: Option.None
         ready: false
+        integrity_failed: false
     })
 }
 
 pub fn recover_if_unready(state: view std.sync.Shared<std.sync.Mutex<RuntimeState>>) -> bool needs { http.Client, std.sys.Clock } {
     std.sync.Shared.try_with_mutex<RuntimeState, bool>(state, |mut runtime: RuntimeState| -> bool {
         if runtime.ready { return true }
+        if runtime.integrity_failed { return false }
         let recovered: Option<marrow.catalog.Catalog> = try {
             Option.Some(marrow.engine.recover(runtime.config, runtime.prefix)?)
         } catch {
@@ -98,6 +101,12 @@ fn unavailable(mut runtime: RuntimeState) {
     runtime.catalog = Option.None
 }
 
+fn corrupt_data(mut runtime: RuntimeState) {
+    runtime.ready = false
+    runtime.catalog = Option.None
+    runtime.integrity_failed = true
+}
+
 fn handle_ready(state: view std.sync.Shared<std.sync.Mutex<RuntimeState>>) -> http.Response {
     let response = std.sync.Shared.try_with_mutex<RuntimeState, http.Response>(state, |mut runtime: RuntimeState| -> http.Response {
         if runtime.ready {
@@ -131,15 +140,15 @@ fn handle_write(state: view std.sync.Shared<std.sync.Mutex<RuntimeState>>, req: 
             marrow.engine.Conflict { .. } => return error(409u16, "batch_conflict", "batch_id already committed with different content"),
             marrow.engine.InvalidBatch { .. } => return error(400u16, "invalid_request", "batch violates write constraints"),
             marrow.engine.Corrupt { .. } => {
-                unavailable(mut runtime)
+                corrupt_data(mut runtime)
                 return error(500u16, "corrupt_data", "stored batch metadata or block is corrupt")
             },
             std.NotFound { .. } => {
-                unavailable(mut runtime)
+                corrupt_data(mut runtime)
                 return error(500u16, "corrupt_data", "committed storage object is missing")
             },
             std.Malformed { .. } | std.json.Bad { .. } => {
-                unavailable(mut runtime)
+                corrupt_data(mut runtime)
                 return error(500u16, "corrupt_data", "stored batch metadata is malformed")
             },
             http.ClientError.Request { .. } | http.ClientError.Response { .. } | http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken | marrow.s3.StatusError { .. } => {
@@ -178,9 +187,18 @@ fn handle_query(state: view std.sync.Shared<std.sync.Mutex<RuntimeState>>, req: 
         } catch {
             marrow.engine.InvalidBatch { .. } => return error(400u16, "invalid_request", "query violates raw-query constraints"),
             marrow.engine.TooManyMatches { .. } => return error(413u16, "result_too_large", "query exceeds 10000 matching samples"),
-            marrow.engine.Corrupt { .. } => return error(500u16, "corrupt_data", "stored telemetry block is corrupt"),
-            std.NotFound { .. } => return error(500u16, "corrupt_data", "committed telemetry block is missing"),
-            std.Malformed { .. } => return error(500u16, "corrupt_data", "stored telemetry block is malformed"),
+            marrow.engine.Corrupt { .. } => {
+                corrupt_data(mut runtime)
+                return error(500u16, "corrupt_data", "stored telemetry block is corrupt")
+            },
+            std.NotFound { .. } => {
+                corrupt_data(mut runtime)
+                return error(500u16, "corrupt_data", "committed telemetry block is missing")
+            },
+            std.Malformed { .. } => {
+                corrupt_data(mut runtime)
+                return error(500u16, "corrupt_data", "stored telemetry block is malformed")
+            },
             http.ClientError.Request { .. } | http.ClientError.Response { .. } | http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken | marrow.s3.StatusError { .. } => {
                 unavailable(mut runtime)
                 return error(503u16, "storage_unavailable", "object storage request failed")

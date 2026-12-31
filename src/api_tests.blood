@@ -36,3 +36,56 @@ test "HTTP API gates traffic on recovery and maps request errors" {
     }
     std.sync.Shared.release_mutex(move state)
 }
+
+test "known block corruption clears readiness until restart" {
+    let digest = "0000000000000000000000000000000000000000000000000000000000000000"
+    let expected = std.bytes.of_str("good")
+    let block_hash = std.enc.hex_str(std.crypto.sha256(expected.view_of()))
+    let block_key = "review/blocks/v1/batch-1/$digest.bin"
+    let config = marrow.s3.Config {
+        endpoint: "http://minio.local:9000"
+        bucket: "telemetry"
+        aws_region: "us-east-1"
+        access_key: "test"
+        secret_key: "test"
+    }
+    let commits = Vec.new<marrow.model.Commit>()
+    commits.push(marrow.model.Commit {
+        version: 1u32
+        batch_id: "batch-1"
+        request_digest: digest
+        metric: "cpu"
+        min_ms: 1
+        max_ms: 1
+        count: 1u32
+        block_key
+        byte_length: 4u64
+        block_sha256: block_hash
+    })
+    let state = new_state(config, "review")
+    std.sync.Shared.with_mutex<RuntimeState, ()>(state, |mut runtime: RuntimeState| {
+        runtime.catalog = Option.Some(marrow.catalog.Catalog { prefix: "review", commits })
+        runtime.ready = true
+    })
+    let stub = http.ClientStubConfig.empty().with_route(http.StubRoute {
+        method: Option.Some(http.Method.Get)
+        matcher: http.StubMatch.Prefix { prefix: "/telemetry/review/blocks/v1/batch-1/" }
+        reply: http.StubReply.Ok {
+            status: 200u16
+            headers: http.ClientHeaders.new()
+            body: std.bytes.of_str("evil")
+        }
+    })
+    provide { App(state), http.Client.Stub(move stub), std.sys.Clock.Test } {
+        let response = http.call(
+            http.Method.Post,
+            "/v1/query",
+            "Content-Type: application/json",
+            "{\"metric\":\"cpu\",\"labels\":{},\"start_ms\":0,\"end_ms\":2,\"op\":\"raw\"}",
+        )
+        assert response.status == 500u16
+        let ready = http.call(http.Method.Get, "/ready")
+        assert ready.status == 503u16
+    }
+    std.sync.Shared.release_mutex(move state)
+}
