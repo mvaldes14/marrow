@@ -4,7 +4,7 @@ The bucket contains everything required to discover, validate and read committed
 
 ## Current prototype scope
 
-The current evaluation slice is CLI-only. `write` validates one batch, conditionally stores an MRW1 block, then conditionally publishes its commit. `query` lists commit pages and fetches candidate blocks on every invocation, so a fresh process discovers committed data from the bucket without a local catalog. Raw range filtering and stable ordering are implemented. Aggregates, HTTP routes, startup catalog caching/readiness, failure injection, and the 10M acceptance run remain out of scope. `scripts/minio-roundtrip.sh` checks write, identical replay, conflicting replay, and fresh-process raw/filtered query against MinIO.
+The current evaluation slice is CLI-only. Every `write`, `ready`, or `query` invocation recovers commit pages before proceeding; `query` uses the recovered in-memory catalog to fetch candidate blocks. Catalog is a flat commit vector, not a metric/time index. A fresh process discovers committed data from the bucket without local state. S3 listing parsing validates response envelope, key/content pairs, and truncation/token consistency; malformed pages fail closed. Raw range filtering and stable ordering are implemented. Aggregates, HTTP routes, long-running readiness, the full failure matrix, and the 10M acceptance run remain out of scope. `scripts/minio-roundtrip.sh` checks write, identical replay, conflict, recovery/readiness, and fresh-process raw/filtered query against MinIO.
 
 ## First integration test
 
@@ -64,7 +64,7 @@ The selective benchmark should fetch one block and zero commit objects after sta
 
 ## Build order
 
-1. Prove the MinIO operations and encode a three-row fixture.
-2. Publish one batch, restart and query it. Exercise the failure matrix.
-3. Add HTTP validation, filters and aggregates.
-4. Run the full fixture and publish measured results alongside the pinned build details.
+1. Prove MinIO operations and encode a three-row fixture (completed).
+2. Publish a batch, recover catalog in a fresh process, and query it (small MinIO fixture completed); stub tests cover ordering, orphan retry, and corrupt blocks. Full failure matrix remains.
+3. Add HTTP validation, indexed catalog/readiness for a long-running process, and aggregate operations.
+4. Run the full fixture and publish measured results alongside pinned build details.

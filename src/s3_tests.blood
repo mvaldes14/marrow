@@ -8,13 +8,31 @@ test "list page reads keys and continuation token" {
         access_key: "minio"
         secret_key: "miniosecret"
     }
-    let body = std.bytes.of_str("<ListBucketResult><Contents><Key>test/a</Key></Contents><NextContinuationToken>next-page</NextContinuationToken></ListBucketResult>")
+    let body = std.bytes.of_str("<ListBucketResult><Contents><Key>test/a</Key></Contents><IsTruncated>true</IsTruncated><NextContinuationToken>next-page</NextContinuationToken></ListBucketResult>")
     let reply = http.StubReply.Ok { status: 200, headers: http.ClientHeaders.new(), body }
     let cfg = http.ClientStubConfig.empty().with_default_reply(move reply)
     provide { http.Client.Stub(move cfg), std.sys.Clock.Fixed } {
         let page = list_page(config, "test/", Option.None, 1)?
         assert page.keys == ["test/a"].to_vec()
         assert page.continuation == Option.Some("next-page")
+    }
+}
+
+test "MinIO namespaced listing page parses" {
+    let config = Config {
+        endpoint: "http://minio.local:9000"
+        bucket: "telemetry"
+        aws_region: "us-east-1"
+        access_key: "minio"
+        secret_key: "miniosecret"
+    }
+    let body = std.bytes.of_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<ListBucketResult xmlns='http://s3.amazonaws.com/doc/2006-03-01/'><Name>telemetry</Name><Prefix>test/</Prefix><KeyCount>1</KeyCount><MaxKeys>1000</MaxKeys><IsTruncated>false</IsTruncated><Contents><Key>test/a</Key><LastModified>2026-12-31T02:27:45.022Z</LastModified><ETag>&#34;etag&#34;</ETag><Size>1</Size><StorageClass>STANDARD</StorageClass></Contents></ListBucketResult>")
+    let reply = http.StubReply.Ok { status: 200u16, headers: http.ClientHeaders.new(), body }
+    let cfg = http.ClientStubConfig.empty().with_default_reply(move reply)
+    provide { http.Client.Stub(move cfg), std.sys.Clock.Fixed } {
+        let page = list_page(config, "test/", Option.None, 1000u64)?
+        assert page.keys == ["test/a"].to_vec()
+        assert page.continuation.is_none()
     }
 }
 
@@ -26,12 +44,112 @@ test "list page accepts final page without continuation" {
         access_key: "minio"
         secret_key: "miniosecret"
     }
-    let body = std.bytes.of_str("<ListBucketResult><Contents><Key>test/a</Key></Contents></ListBucketResult>")
+    let body = std.bytes.of_str("<ListBucketResult><Contents><Key>test/a</Key></Contents><IsTruncated>false</IsTruncated></ListBucketResult>")
     let reply = http.StubReply.Ok { status: 200, headers: http.ClientHeaders.new(), body }
     let cfg = http.ClientStubConfig.empty().with_default_reply(move reply)
     provide { http.Client.Stub(move cfg), std.sys.Clock.Fixed } {
         let page = list_page(config, "test/", Option.None, 1)?
         assert page.keys == ["test/a"].to_vec()
         assert page.continuation.is_none()
+    }
+}
+
+test "list page rejects truncated XML instead of returning partial keys" {
+    let config = Config {
+        endpoint: "http://minio.local:9000"
+        bucket: "telemetry"
+        aws_region: "us-east-1"
+        access_key: "minio"
+        secret_key: "miniosecret"
+    }
+    let reply = http.StubReply.Ok { status: 200u16, headers: http.ClientHeaders.new(), body: std.bytes.of_str("<ListBucketResult><Contents><Key>test/a</Key></Contents>") }
+    let cfg = http.ClientStubConfig.empty().with_default_reply(move reply)
+    provide { http.Client.Stub(move cfg), std.sys.Clock.Fixed } {
+        let failed = try { let _ = list_page(config, "test/", Option.None, 10u64)?; false } catch { StatusError { status: 500u16 } => true, _ => ? }
+        assert failed
+    }
+}
+
+test "list page rejects malformed XML declaration" {
+    let config = Config {
+        endpoint: "http://minio.local:9000"
+        bucket: "telemetry"
+        aws_region: "us-east-1"
+        access_key: "minio"
+        secret_key: "miniosecret"
+    }
+    let body = std.bytes.of_str("<?xml invalid?><ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>")
+    let reply = http.StubReply.Ok { status: 200u16, headers: http.ClientHeaders.new(), body }
+    let cfg = http.ClientStubConfig.empty().with_default_reply(move reply)
+    provide { http.Client.Stub(move cfg), std.sys.Clock.Fixed } {
+        let failed = try { let _ = list_page(config, "test/", Option.None, 10u64)?; false } catch { StatusError { status: 500u16 } => true, _ => ? }
+        assert failed
+    }
+}
+
+test "list page rejects leading bytes outside XML root" {
+    let config = Config {
+        endpoint: "http://minio.local:9000"
+        bucket: "telemetry"
+        aws_region: "us-east-1"
+        access_key: "minio"
+        secret_key: "miniosecret"
+    }
+    let body = std.bytes.of_str("garbage<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>")
+    let reply = http.StubReply.Ok { status: 200u16, headers: http.ClientHeaders.new(), body }
+    let cfg = http.ClientStubConfig.empty().with_default_reply(move reply)
+    provide { http.Client.Stub(move cfg), std.sys.Clock.Fixed } {
+        let failed = try { let _ = list_page(config, "test/", Option.None, 10u64)?; false } catch { StatusError { status: 500u16 } => true, _ => ? }
+        assert failed
+    }
+}
+
+test "list page rejects Key outside Contents" {
+    let config = Config {
+        endpoint: "http://minio.local:9000"
+        bucket: "telemetry"
+        aws_region: "us-east-1"
+        access_key: "minio"
+        secret_key: "miniosecret"
+    }
+    let body = std.bytes.of_str("<ListBucketResult><Contents></Contents><Key>test/a</Key><IsTruncated>false</IsTruncated></ListBucketResult>")
+    let reply = http.StubReply.Ok { status: 200u16, headers: http.ClientHeaders.new(), body }
+    let cfg = http.ClientStubConfig.empty().with_default_reply(move reply)
+    provide { http.Client.Stub(move cfg), std.sys.Clock.Fixed } {
+        let failed = try { let _ = list_page(config, "test/", Option.None, 10u64)?; false } catch { StatusError { status: 500u16 } => true, _ => ? }
+        assert failed
+    }
+}
+
+test "list page rejects trailing bytes outside XML root" {
+    let config = Config {
+        endpoint: "http://minio.local:9000"
+        bucket: "telemetry"
+        aws_region: "us-east-1"
+        access_key: "minio"
+        secret_key: "miniosecret"
+    }
+    let body = std.bytes.of_str("<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>garbage")
+    let reply = http.StubReply.Ok { status: 200u16, headers: http.ClientHeaders.new(), body }
+    let cfg = http.ClientStubConfig.empty().with_default_reply(move reply)
+    provide { http.Client.Stub(move cfg), std.sys.Clock.Fixed } {
+        let failed = try { let _ = list_page(config, "test/", Option.None, 10u64)?; false } catch { StatusError { status: 500u16 } => true, _ => ? }
+        assert failed
+    }
+}
+
+test "truncated listing without a continuation token fails closed" {
+    let config = Config {
+        endpoint: "http://minio.local:9000"
+        bucket: "telemetry"
+        aws_region: "us-east-1"
+        access_key: "minio"
+        secret_key: "miniosecret"
+    }
+    let reply = http.StubReply.Ok { status: 200u16, headers: http.ClientHeaders.new(), body: std.bytes.of_str("<ListBucketResult><IsTruncated>true</IsTruncated></ListBucketResult>") }
+    let cfg = http.ClientStubConfig.empty().with_default_reply(move reply)
+    provide { http.Client.Stub(move cfg), std.sys.Clock.Fixed } {
+        let failed = try { let _ = list_page(config, "test/", Option.None, 10u64)?; false } catch { StatusError { status: 500u16 } => true, _ => ? }
+        assert failed
     }
 }

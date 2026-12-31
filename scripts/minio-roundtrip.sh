@@ -27,9 +27,11 @@ conflict_output=$("$binary" write "$endpoint" "$MARROW_BUCKET" "$prefix" "$confl
 conflict_status=$?
 set -e
 if [[ $conflict_status -ne 1 || "$conflict_output" != "blood failure: marrow.engine.Conflict" ]]; then
-  printf 'expected Conflict, got exit=%s output=%s\\n' "$conflict_status" "$conflict_output" >&2
+  printf 'expected Conflict, got exit=%s output=%s\n' "$conflict_status" "$conflict_output" >&2
   exit 1
 fi
+ready=$("$binary" ready "$endpoint" "$MARROW_BUCKET" "$prefix")
+python3 -c 'import json,sys; result=json.loads(sys.argv[1]); assert result == {"ready":True,"commit_count":1}, result' "$ready"
 
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
@@ -37,4 +39,4 @@ result=$(cd "$work" && "$binary" query "$endpoint" "$MARROW_BUCKET" "$prefix" "$
 python3 -c 'import json,sys; rows=json.loads(sys.argv[1])["samples"]; assert [x["ts_ms"] for x in rows] == [1000,2000,3000], rows; assert [x["value"] for x in rows] == [1.5,2.5,3.5], rows' "$result"
 filtered=$(cd "$work" && "$binary" query "$endpoint" "$MARROW_BUCKET" "$prefix" "$filter_body")
 python3 -c 'import json,sys; rows=json.loads(sys.argv[1])["samples"]; assert [x["ts_ms"] for x in rows] == [1000], rows; assert rows[0]["labels"] == {"node":"a"}, rows' "$filtered"
-printf 'MinIO write/replay/fresh-process raw + filtered query passed: %s\n' "$prefix"
+printf 'MinIO write/replay/conflict/recovery/readiness/query passed: %s\n' "$prefix"
