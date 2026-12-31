@@ -20,9 +20,10 @@ services:
       minio:
         condition: service_healthy
     entrypoint: ["/bin/sh", "-ec"]
-    command: >-
-      mcli alias set local http://minio:9000 marrow-test marrow-test-secret;
-      mcli mb --ignore-existing local/telemetry
+    command:
+      - >-
+        mcli alias set local http://minio:9000 marrow-test marrow-test-secret;
+        mcli mb --ignore-existing local/telemetry
 
   integration:
     build: .
@@ -63,6 +64,5 @@ services:
     depends_on:
       marrow-otlp:
         condition: service_healthy
-    entrypoint: ["telemetrygen"]
     command: ["metrics", "--otlp-http", "--otlp-insecure", "--otlp-endpoint", "marrow-otlp:7400", "--metrics", "10"]
     profiles: ["telemetry"]
