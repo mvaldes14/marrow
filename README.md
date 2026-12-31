@@ -6,7 +6,7 @@ Marrow v0.1 is a single-process numeric gauge store backed only by an S3-compati
 
 Minimal durable vertical slice, pinned to Blood 0.0.27. CLI supports a write batch, durable MRW1 block + commit, same-body replay, different-body conflict, raw range query, label filtering, and deterministic row ordering. CLI invocations recover remote commit pages before proceeding. The long-running HTTP service recovers once at startup, gates traffic on readiness, and updates its in-memory catalog after durable commits. No local telemetry state.
 
-HTTP surface: `GET /ready`, `POST /v1/write`, and `POST /v1/query` (raw operation only). Request bodies are capped at 8 MiB. Transient storage failures leave service unready until recovery succeeds; detected committed-data corruption keeps process unready. Aggregates, full failure-injection matrix, 10M acceptance run, and broad S3/TLS support remain deferred. This is an evaluation prototype, not production-ready. SigV4 uses Blood `std.crypto` SHA-256/HMAC, which is unaudited; use only with synthetic data in trusted lab.
+HTTP surface: `GET /ready`, `POST /v1/write`, `POST /v1/query` (raw operation only), and `POST /v1/metrics` for numeric OTLP/HTTP protobuf gauges. Request bodies are capped at 8 MiB. Transient storage failures leave service unready until recovery succeeds; detected committed-data corruption keeps process unready. Aggregates, full failure-injection matrix, 10M acceptance run, and broad S3/TLS support remain deferred. This is an evaluation prototype, not production-ready. SigV4 uses Blood `std.crypto` SHA-256/HMAC, which is unaudited; use only with synthetic data in trusted lab.
 
 ## Local MinIO run
 
@@ -46,7 +46,27 @@ curl -i -H 'Content-Type: application/json' --data-binary @tests/fixtures/write-
 curl -i -H 'Content-Type: application/json' --data-binary @tests/fixtures/query-raw.json http://127.0.0.1:7400/v1/query
 ```
 
-Listener binds loopback only. During recovery or after a storage failure, `/ready` returns 503 and write/query return 503. First new write returns 201; byte-identical replay returns 200. This endpoint has no authentication; keep it on trusted local interfaces.
+Listener defaults to loopback; `0.0.0.0` is accepted for explicitly isolated container networks. During recovery or after a storage failure, `/ready` returns 503 and write/query/metrics return 503. First new write returns 201; byte-identical replay returns 200. This endpoint has no authentication; keep it on trusted local interfaces.
+
+## Docker integration and OTLP telemetry
+
+Docker Compose builds Marrow with pinned Blood 0.0.27, starts PGSTY Silo (MinIO-compatible S3), creates `telemetry`, then runs CLI and HTTP integration smoke tests:
+
+```sh
+docker compose up --build --abort-on-container-exit integration
+docker compose down
+```
+
+Silo API/console bind to host loopback on ports 9000/9001. Marrow accepts numeric gauge metrics over OTLP/HTTP protobuf at `/v1/metrics`. Run OpenTelemetry `telemetrygen` on demand (default 10 generated data points):
+
+```sh
+docker compose --profile telemetry up -d --build marrow-otlp
+docker compose --profile telemetry run --rm telemetrygen metrics --otlp-http --otlp-insecure --otlp-endpoint marrow-otlp:7400 --metrics 10
+docker compose --profile telemetry exec marrow-otlp marrow query http://minio:9000 telemetry otlp /opt/marrow/tests/fixtures/query-otlp-generated.json
+docker compose --profile telemetry down
+```
+
+Query returns generated `gen` gauge samples read back from Silo’s MinIO-compatible S3 bucket, verifying durable OTLP ingest rather than generator delivery alone. Use `--metrics 100` to request more points. OTLP gRPC, sums, histograms, and exponential histograms are not supported. The test services stay on Compose’s private network; credentials are fixed test-only values. Keep S3 ports off untrusted networks.
 
 ## Development
 

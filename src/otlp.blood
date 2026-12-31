@@ -1,0 +1,143 @@
+namespace marrow.otlp
+
+pub struct MetricBatch {
+    pub name: str
+    pub samples: Vec<marrow.model.Sample>
+}
+
+fn key_value(mut r: proto.Reader, data: [u8]) -> Option<(str, str)> fails { proto.Error } {
+    let key = ""
+    let value = ""
+    let has_value = false
+    while r.next(data)? is .Some(field) {
+        match field.number() {
+            1u32 if field.wire() is .LengthDelimited => key = r.string(data, field)?,
+            2u32 if field.wire() is .LengthDelimited => {
+                let any_reader = r.child(data, field)?
+                while any_reader.next(data)? is .Some(vf) {
+                    match vf.number() {
+                        1u32 if vf.wire() is .LengthDelimited => { value = any_reader.string(data, vf)?; has_value = true },
+                        2u32 if vf.wire() is .Varint => { value = if any_reader.bool(data, vf)? { "true" } else { "false" }; has_value = true },
+                        3u32 if vf.wire() is .Varint => { value = "${any_reader.int64(data, vf)?}"; has_value = true },
+                        4u32 if vf.wire() is .Fixed64 => { value = "${any_reader.double(data, vf)?}"; has_value = true },
+                        _ => (),
+                    }
+                }
+            },
+            _ => (),
+        }
+    }
+    if key.len() > 0 && has_value { Option.Some((key, value)) } else { Option.None }
+}
+
+fn labels_from_attrs(mut r: proto.Reader, data: [u8], field_number: u32) -> Map<str, str> fails { proto.Error } {
+    let labels = Map.new<str, str>()
+    while r.next(data)? is .Some(field) {
+        if field.number() == field_number && field.wire() is .LengthDelimited {
+            let kv_reader = r.child(data, field)?
+            let pair = key_value(mut kv_reader, data)?
+            if pair is .Some((key, value)) { labels.insert(key, value) }
+        }
+    }
+    labels
+}
+
+fn number_point(mut r: proto.Reader, data: [u8], inherited: Map<str, str>) -> Option<marrow.model.Sample> fails { proto.Error } {
+    let labels = inherited.clone()
+    let timestamp = 0u64
+    let value = 0.0
+    let has_timestamp = false
+    let has_value = false
+    while r.next(data)? is .Some(field) {
+        match field.number() {
+            3u32 if field.wire() is .Fixed64 => { timestamp = r.fixed64(data, field)?; has_timestamp = true },
+            4u32 if field.wire() is .Fixed64 => { value = r.double(data, field)?; has_value = true },
+            6u32 if field.wire() is .Fixed64 => { value = r.sfixed64(data, field)?.to_f64(); has_value = true },
+            7u32 if field.wire() is .LengthDelimited => {
+                let point_reader = r.child(data, field)?
+                let pair = key_value(mut point_reader, data)?
+                if pair is .Some((key, label_value)) { labels.insert(key, label_value) }
+            },
+            _ => (),
+        }
+    }
+    if !has_timestamp || !has_value || timestamp > 9_223_372_036_854_775_807u64 { return Option.None }
+    Option.Some(marrow.model.Sample { ts_ms: (timestamp / 1_000_000u64).to_i64(), labels, value })
+}
+
+fn gauge(mut r: proto.Reader, data: [u8], labels: Map<str, str>) -> Vec<marrow.model.Sample> fails { proto.Error } {
+    let samples = Vec.new<marrow.model.Sample>()
+    while r.next(data)? is .Some(field) {
+        if field.number() == 1u32 && field.wire() is .LengthDelimited {
+            let point_reader = r.child(data, field)?
+            let point = number_point(mut point_reader, data, labels)?
+            if point is .Some(sample) { samples.push(sample) }
+        }
+    }
+    samples
+}
+
+fn metric(mut r: proto.Reader, data: [u8], labels: Map<str, str>) -> Option<MetricBatch> fails { proto.Error } {
+    let name = ""
+    let samples = Vec.new<marrow.model.Sample>()
+    while r.next(data)? is .Some(field) {
+        match field.number() {
+            1u32 if field.wire() is .LengthDelimited => name = r.string(data, field)?,
+            5u32 if field.wire() is .LengthDelimited => {
+                let gauge_reader = r.child(data, field)?
+                samples = gauge(mut gauge_reader, data, labels)?
+            },
+            _ => (),
+        }
+    }
+    if name.len() == 0 || samples.len() == 0u64 { return Option.None }
+    Option.Some(MetricBatch { name, samples })
+}
+
+fn scope_metrics(mut r: proto.Reader, data: [u8], labels: Map<str, str>, mut out: Vec<MetricBatch>) fails { proto.Error } {
+    while r.next(data)? is .Some(field) {
+        if field.number() == 2u32 && field.wire() is .LengthDelimited {
+            let metric_reader = r.child(data, field)?
+            let found = metric(mut metric_reader, data, labels)?
+            if found is .Some(batch) { out.push(batch) }
+        }
+    }
+}
+
+fn resource_metrics(mut r: proto.Reader, data: [u8], mut out: Vec<MetricBatch>) fails { proto.Error } {
+    let resource_labels = Map.new<str, str>()
+    let scope_payloads = Vec.new<Vec<u8>>()
+    while r.next(data)? is .Some(field) {
+        match field.number() {
+            1u32 if field.wire() is .LengthDelimited => {
+                let resource = r.child(data, field)?
+                resource_labels = labels_from_attrs(mut resource, data, 1u32)?
+            },
+            2u32 if field.wire() is .LengthDelimited => scope_payloads.push(r.bytes(data, field)?),
+            _ => (),
+        }
+    }
+    for payload in scope_payloads {
+        let scope_reader = proto.Reader.new(payload.view_of(), proto.Options.standard())?
+        scope_metrics(mut scope_reader, payload.view_of(), resource_labels, mut out)?
+    }
+}
+
+pub fn decode_request(data: [u8]) -> Vec<MetricBatch> fails { proto.Error } {
+    let out = Vec.new<MetricBatch>()
+    let opts = proto.Options {
+        max_message_bytes: 8_388_608u64
+        max_depth: 100u64
+        max_fields: 1_048_576u64
+        max_unknown_bytes: 8_388_608u64
+        discard_unknown: true
+    }
+    let r = proto.Reader.new(data, opts)?
+    while r.next(data)? is .Some(field) {
+        if field.number() == 1u32 && field.wire() is .LengthDelimited {
+            let resource_reader = r.child(data, field)?
+            resource_metrics(mut resource_reader, data, mut out)?
+        }
+    }
+    out
+}
