@@ -14,7 +14,7 @@ Pin a Blood compiler revision and record it in the repository. Before building H
 
 | Module | Responsibility |
 | --- | --- |
-| api | Decode bounded JSON and translate errors into the spec |
+| api | Decode bounded JSON batches/queries and OTLP/HTTP protobuf metrics; translate errors into the spec |
 | engine | Serialize operations, manage readiness and reconcile retries |
 | codec | Encode and validate deterministic v1 blocks |
 | store | create_if_absent, get and list_page over a prefix |
@@ -25,12 +25,26 @@ Keep one active storage operation at a time. The manual `http.App` buffers a bou
 
 ## Two objects per batch
 
-All keys are relative to the configured prefix. Compute D as lowercase hex SHA-256 of the original request body using a library. Use a deterministic encoder.
+All keys are relative to the configured prefix. For JSON writes, compute D as lowercase hex SHA-256 of the original request body. OTLP/HTTP protobuf requests are decoded into one internal batch per supported metric; batch IDs derive from the OTLP request digest and metric position, while each internal batch is hashed for its immutable block identity. Use a deterministic encoder.
 
 - blocks/v1/{batch_id}/{D}.bin holds immutable column data.
 - commits/v1/{batch_id}.json publishes one batch. Store version, batch ID, request digest, metric, minimum and maximum timestamp inclusive, row count, byte length and SHA-256 of the block. Derive the block key from the ID and D.
 
 A commit object is the sole publication point. A block without a commit is invisible. Different payloads for a single ID have different block keys, so a losing retry cannot replace published bytes.
+
+### Signal prefix and tested example
+
+Treat the configured S3 prefix as a signal namespace, not an ingest-protocol namespace. For metrics, use bucket `telemetry` and prefix `metrics`; S3 keys then begin `metrics/`, not `telemetry/metrics/` (the bucket name is outside the object key) and not `otlp/` (OTLP is the transport).
+
+The Compose integration test runs Marrow with `--storage s3://telemetry/metrics`, sends 10 generated gauge points through OTLP/HTTP using `telemetrygen`, then queries metric `gen` with `tests/fixtures/query-otlp-generated.json`. The test confirms all 10 points are readable after persistence. Object IDs and SHA-256 digests vary by request, so concrete keys have this shape. `<request-digest-prefix>` is first 40 hex chars of OTLP request SHA-256:
+
+```text
+bucket: telemetry
+metrics/blocks/v1/otlp-<request-digest-prefix>-<metric-index>/<internal-request-sha256>.bin
+metrics/commits/v1/otlp-<request-digest-prefix>-<metric-index>.json
+```
+
+The binary block stores normalized samples; the commit JSON stores metadata and points to the block. The incoming protobuf request is not itself stored as an S3 object.
 
 ### Block format
 
