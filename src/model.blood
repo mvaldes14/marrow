@@ -53,3 +53,9 @@ pub struct ReadyResult {
     pub ready: bool
     pub commit_count: u64
 }
+
+@derive(std.Json)
+pub struct ErrorResult {
+    pub error: str
+    pub message: str
+}

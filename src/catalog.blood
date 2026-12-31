@@ -12,3 +12,15 @@ pub fn count(catalog: Catalog) -> u64 {
 pub fn prefix(catalog: Catalog) -> str {
     catalog.prefix.clone()
 }
+
+fn has_batch_id(commits: Vec<marrow.model.Commit>, batch_id: str) -> bool {
+    for current in commits {
+        if current.batch_id == batch_id { return true }
+    }
+    false
+}
+
+pub fn install(move catalog: Catalog, move commit: marrow.model.Commit) -> Catalog {
+    if !has_batch_id(catalog.commits, commit.batch_id) { catalog.commits.push(move commit) }
+    catalog
+}

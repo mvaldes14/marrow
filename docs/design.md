@@ -4,7 +4,7 @@ The bucket contains everything required to discover, validate and read committed
 
 ## Current prototype scope
 
-The current evaluation slice is CLI-only. Every `write`, `ready`, or `query` invocation recovers commit pages before proceeding; `query` uses the recovered in-memory catalog to fetch candidate blocks. Catalog is a flat commit vector, not a metric/time index. A fresh process discovers committed data from the bucket without local state. S3 listing parsing validates response envelope, key/content pairs, and truncation/token consistency; malformed pages fail closed. Raw range filtering and stable ordering are implemented. Aggregates, HTTP routes, long-running readiness, the full failure matrix, and the 10M acceptance run remain out of scope. `scripts/minio-roundtrip.sh` checks write, identical replay, conflict, recovery/readiness, and fresh-process raw/filtered query against MinIO.
+The current evaluation slice includes CLI commands and a loopback HTTP service. CLI `write`, `ready`, and `query` invocations recover commit pages before proceeding. The service starts unready, retries bucket recovery on a one-second tick, and exposes `/ready` as 503 until recovery succeeds. Transient write/query storage failures clear readiness and retry recovery; a detected missing or corrupt committed object permanently clears readiness for that process. A successful write installs its commit in the in-memory catalog before replying. Catalog remains a flat commit vector, not a metric/time index. A fresh process discovers committed data from the bucket without local state. S3 listing parsing validates response envelope, key/content pairs, and truncation/token consistency; malformed pages fail closed. Raw range filtering and stable ordering are implemented. Aggregates, indexed catalog, full failure matrix, and 10M acceptance run remain out of scope. `scripts/minio-roundtrip.sh` checks CLI persistence; `scripts/http-minio-smoke.sh` checks HTTP readiness, write/replay/conflict, and raw query against MinIO.
 
 ## First integration test
 
@@ -21,7 +21,7 @@ Pin a Blood compiler revision and record it in the repository. Before building H
 | catalog | Map batch IDs to commits and metric names to time ranges |
 | query | Prune blocks, filter rows and reduce results |
 
-Start with one active request and no waiting queue. Reject excess work with 429 before reading the body. The engine owns catalog updates. Queries cannot race a write.
+Keep one active storage operation at a time. The manual `http.App` buffers a bounded request body before handler dispatch, so its 429 lock-busy response cannot reject before body receipt; synchronous dispatch normally serializes handlers and makes this response rare. A lower-level `Handler.check_head` admission path is deferred. API handlers hold the shared state mutex across storage operations, so queries cannot observe a partially installed commit. The API installs a successful commit into the catalog before acknowledging; moving this ownership into the engine is a later cleanup.
 
 ## Two objects per batch
 
@@ -66,5 +66,5 @@ The selective benchmark should fetch one block and zero commit objects after sta
 
 1. Prove MinIO operations and encode a three-row fixture (completed).
 2. Publish a batch, recover catalog in a fresh process, and query it (small MinIO fixture completed); stub tests cover ordering, orphan retry, and corrupt blocks. Full failure matrix remains.
-3. Add HTTP validation, indexed catalog/readiness for a long-running process, and aggregate operations.
+3. Add indexed catalog/readiness reconciliation and aggregate operations; the initial HTTP routes and readiness gate are implemented, but admission remains buffered and recovery still scans all commit pages.
 4. Run the full fixture and publish measured results alongside pinned build details.

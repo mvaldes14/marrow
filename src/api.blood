@@ -1,0 +1,210 @@
+namespace marrow.api
+
+const MAX_BODY_BYTES: u64 = 8_388_608u64
+
+pub struct RuntimeState {
+    config: marrow.s3.Config
+    prefix: str
+    catalog: Option<marrow.catalog.Catalog>
+    ready: bool
+    integrity_failed: bool
+}
+
+pub fn new_state(move config: marrow.s3.Config, move prefix: str) -> std.sync.Shared<std.sync.Mutex<RuntimeState>> {
+    std.sync.Shared.new_mutex(RuntimeState {
+        config
+        prefix
+        catalog: Option.None
+        ready: false
+        integrity_failed: false
+    })
+}
+
+pub fn recover_if_unready(state: view std.sync.Shared<std.sync.Mutex<RuntimeState>>) -> bool needs { http.Client, std.sys.Clock } {
+    std.sync.Shared.try_with_mutex<RuntimeState, bool>(state, |mut runtime: RuntimeState| -> bool {
+        if runtime.ready { return true }
+        if runtime.integrity_failed { return false }
+        let recovered: Option<marrow.catalog.Catalog> = try {
+            Option.Some(marrow.engine.recover(runtime.config, runtime.prefix)?)
+        } catch {
+            http.ClientError.Request { .. } | http.ClientError.Response { .. } => Option.None,
+            http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => Option.None,
+            std.NotFound { .. } | std.Malformed { .. } | std.json.Bad { .. } => Option.None,
+            marrow.s3.StatusError { .. } | marrow.engine.InvalidBatch { .. } | marrow.engine.Corrupt { .. } => Option.None,
+        }
+        if recovered is .Some(catalog) {
+            runtime.catalog = Option.Some(catalog)
+            runtime.ready = true
+            true
+        } else {
+            runtime.catalog = Option.None
+            runtime.ready = false
+            false
+        }
+    }) ?? false
+}
+
+pub layer App(state: std.sync.Shared<std.sync.Mutex<RuntimeState>>): http.App needs { http.Client, std.sys.Clock } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add_endpoint(http.Endpoint.with_max_body(http.post_route("/v1/write"), MAX_BODY_BYTES), 1u32)?
+        b.add_endpoint(http.Endpoint.with_max_body(http.post_route("/v1/query"), MAX_BODY_BYTES), 2u32)?
+        b.add_endpoint(http.get_route("/ready"), 3u32)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(response) { return response }
+        match req.route_id {
+            1u32 => handle_write(state, req)
+            2u32 => handle_query(state, req)
+            3u32 => handle_ready(state)
+            _ => http.Response.status(404u16),
+        }
+    }
+}
+
+fn error(status: u16, move code: str, move message: str) -> http.Response {
+    http.Response.json(status, marrow.model.ErrorResult { error: code, message })
+}
+
+fn json_content_type(req: http.Request) -> bool {
+    let Some(raw) = req.header("content-type") else { return false }
+    let media = std.text.trim(raw.split(";")[0])
+    std.text.eq_ignore_ascii_case(media, "application/json")
+}
+
+fn parse_batch(raw: [u8]) -> Option<marrow.model.Batch> {
+    let parsed: Option<marrow.model.Batch> = try {
+        if !marrow.json_validation.has_unique_keys(raw)? { return Option.None }
+        let text = std.text.from_utf8_slice(raw)?
+        Option.Some(std.json.decode<marrow.model.Batch>(text)?)
+    } catch {
+        std.json.Bad { .. } => Option.None,
+        std.Malformed { .. } => Option.None,
+    }
+    parsed
+}
+
+fn parse_query(raw: [u8]) -> Option<marrow.model.Query> {
+    let parsed: Option<marrow.model.Query> = try {
+        if !marrow.json_validation.has_unique_keys(raw)? { return Option.None }
+        let text = std.text.from_utf8_slice(raw)?
+        Option.Some(std.json.decode<marrow.model.Query>(text)?)
+    } catch {
+        std.json.Bad { .. } => Option.None,
+        std.Malformed { .. } => Option.None,
+    }
+    parsed
+}
+
+fn unavailable(mut runtime: RuntimeState) {
+    runtime.ready = false
+    runtime.catalog = Option.None
+}
+
+fn corrupt_data(mut runtime: RuntimeState) {
+    runtime.ready = false
+    runtime.catalog = Option.None
+    runtime.integrity_failed = true
+}
+
+fn handle_ready(state: view std.sync.Shared<std.sync.Mutex<RuntimeState>>) -> http.Response {
+    let response = std.sync.Shared.try_with_mutex<RuntimeState, http.Response>(state, |mut runtime: RuntimeState| -> http.Response {
+        if runtime.ready {
+            let count = match runtime.catalog {
+                .Some(catalog) => marrow.catalog.count(catalog),
+                .None => 0u64,
+            }
+            http.Response.json(200u16, marrow.model.ReadyResult { ready: true, commit_count: count })
+        } else {
+            http.Response.json(503u16, marrow.model.ReadyResult { ready: false, commit_count: 0u64 })
+        }
+    })
+    response ?? http.Response.json(503u16, marrow.model.ReadyResult { ready: false, commit_count: 0u64 })
+}
+
+fn handle_write(state: view std.sync.Shared<std.sync.Mutex<RuntimeState>>, req: http.Request) -> http.Response needs { http.Client, std.sys.Clock } {
+    let response = std.sync.Shared.try_with_mutex<RuntimeState, http.Response>(state, |mut runtime: RuntimeState| -> http.Response {
+        if !runtime.ready || runtime.catalog is .None {
+            return error(503u16, "not_ready", "catalog recovery incomplete")
+        }
+        if !json_content_type(req) {
+            return error(415u16, "unsupported_media_type", "Content-Type must be application/json")
+        }
+        let raw = req.body_bytes()
+        let Some(batch) = parse_batch(raw) else {
+            return error(400u16, "invalid_request", "request body must be valid JSON batch")
+        }
+        let outcome = try {
+            marrow.engine.write_batch(runtime.config, runtime.prefix, raw, batch)?
+        } catch {
+            marrow.engine.Conflict { .. } => return error(409u16, "batch_conflict", "batch_id already committed with different content"),
+            marrow.engine.InvalidBatch { .. } => return error(400u16, "invalid_request", "batch violates write constraints"),
+            marrow.engine.Corrupt { .. } => {
+                corrupt_data(mut runtime)
+                return error(500u16, "corrupt_data", "stored batch metadata or block is corrupt")
+            },
+            std.NotFound { .. } => {
+                corrupt_data(mut runtime)
+                return error(500u16, "corrupt_data", "committed storage object is missing")
+            },
+            std.Malformed { .. } | std.json.Bad { .. } => {
+                corrupt_data(mut runtime)
+                return error(500u16, "corrupt_data", "stored batch metadata is malformed")
+            },
+            http.ClientError.Request { .. } | http.ClientError.Response { .. } | http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken | marrow.s3.StatusError { .. } => {
+                unavailable(mut runtime)
+                return error(503u16, "storage_unavailable", "object storage request failed")
+            },
+        }
+        let catalog_option = std.Option.take(mut runtime.catalog)
+        let Some(catalog) = catalog_option else {
+            unavailable(mut runtime)
+            return error(503u16, "not_ready", "catalog recovery incomplete")
+        }
+        runtime.catalog = Option.Some(marrow.catalog.install(move catalog, move outcome.commit))
+        http.Response.json(if outcome.created { 201u16 } else { 200u16 }, outcome.result)
+    })
+    response ?? error(429u16, "busy", "another request is active")
+}
+
+fn handle_query(state: view std.sync.Shared<std.sync.Mutex<RuntimeState>>, req: http.Request) -> http.Response needs { http.Client, std.sys.Clock } {
+    let response = std.sync.Shared.try_with_mutex<RuntimeState, http.Response>(state, |mut runtime: RuntimeState| -> http.Response {
+        if !runtime.ready || runtime.catalog is .None {
+            return error(503u16, "not_ready", "catalog recovery incomplete")
+        }
+        if !json_content_type(req) {
+            return error(415u16, "unsupported_media_type", "Content-Type must be application/json")
+        }
+        let raw = req.body_bytes()
+        let Some(query) = parse_query(raw) else {
+            return error(400u16, "invalid_request", "request body must be valid JSON query")
+        }
+        let Some(catalog) = runtime.catalog else {
+            return error(503u16, "not_ready", "catalog recovery incomplete")
+        }
+        let result = try {
+            marrow.engine.query_raw(runtime.config, catalog, query)?
+        } catch {
+            marrow.engine.InvalidBatch { .. } => return error(400u16, "invalid_request", "query violates raw-query constraints"),
+            marrow.engine.TooManyMatches { .. } => return error(413u16, "result_too_large", "query exceeds 10000 matching samples"),
+            marrow.engine.Corrupt { .. } => {
+                corrupt_data(mut runtime)
+                return error(500u16, "corrupt_data", "stored telemetry block is corrupt")
+            },
+            std.NotFound { .. } => {
+                corrupt_data(mut runtime)
+                return error(500u16, "corrupt_data", "committed telemetry block is missing")
+            },
+            std.Malformed { .. } => {
+                corrupt_data(mut runtime)
+                return error(500u16, "corrupt_data", "stored telemetry block is malformed")
+            },
+            http.ClientError.Request { .. } | http.ClientError.Response { .. } | http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken | marrow.s3.StatusError { .. } => {
+                unavailable(mut runtime)
+                return error(503u16, "storage_unavailable", "object storage request failed")
+            },
+        }
+        http.Response.json(200u16, result)
+    })
+    response ?? error(429u16, "busy", "another request is active")
+}
