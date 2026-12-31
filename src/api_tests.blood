@@ -23,6 +23,12 @@ test "HTTP API gates traffic on recovery and maps request errors" {
         let unsupported = http.call(http.Method.Post, "/v1/write", "Content-Type: text/plain", "{}")
         assert unsupported.status == 415u16
 
+        let unsupported_otlp = http.call(http.Method.Post, "/v1/metrics", "Content-Type: text/plain", "{}")
+        assert unsupported_otlp.status == 415u16
+
+        let empty_otlp = http.call(http.Method.Post, "/v1/metrics", "Content-Type: application/x-protobuf", "")
+        assert empty_otlp.status == 400u16
+
         let malformed = http.call(http.Method.Post, "/v1/query", "Content-Type: application/json", "{")
         assert malformed.status == 400u16
 

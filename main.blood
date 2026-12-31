@@ -57,8 +57,8 @@ pub fn main() -> u8 needs { std.sys.Host } fails {
     }
     if command == "serve" && args.len() == 7u64 && args[1] == "--listen" && args[3] == "--storage" && args[5] == "--endpoint" {
         let listen = args[2].clone()
-        if !listen.starts_with("127.0.0.1:") { fail marrow.engine.InvalidBatch {} }
-        let port_raw = std.text.parse_u64(listen[10..])?
+        let listen_prefix = if listen.starts_with("127.0.0.1:") { "127.0.0.1:" } else if listen.starts_with("0.0.0.0:") { "0.0.0.0:" } else { fail marrow.engine.InvalidBatch {} }
+        let port_raw = std.text.parse_u64(listen[listen_prefix.len()..])?
         if port_raw == 0u64 || port_raw > 65535u64 { fail marrow.engine.InvalidBatch {} }
         let storage = args[4].clone()
         if !storage.starts_with("s3://") { fail marrow.engine.InvalidBatch {} }
@@ -66,7 +66,7 @@ pub fn main() -> u8 needs { std.sys.Host } fails {
         let parts = location.split_once("/")?
         if parts.before.is_empty() || parts.after.is_empty() { fail marrow.engine.InvalidBatch {} }
         let config = make_config(args[6], parts.before)?
-        serve_http(config, parts.after, port_raw.to_u16())?
+        serve_http(config, parts.after, port_raw.to_u16(), listen_prefix == "0.0.0.0:")?
         return 0u8
     }
     if command == "query" && args.len() == 5u64 {
@@ -84,11 +84,11 @@ pub fn main() -> u8 needs { std.sys.Host } fails {
         }
         return 0u8
     }
-    std.sys.Stdio.write_out("usage: marrow probe <endpoint> <bucket> <prefix>\n       marrow ready <endpoint> <bucket> <prefix>\n       marrow write <endpoint> <bucket> <prefix> <batch.json>\n       marrow query <endpoint> <bucket> <prefix> <query.json>\n       marrow serve --listen 127.0.0.1:<port> --storage s3://<bucket>/<prefix> --endpoint <url>\n")?
+    std.sys.Stdio.write_out("usage: marrow probe <endpoint> <bucket> <prefix>\n       marrow ready <endpoint> <bucket> <prefix>\n       marrow write <endpoint> <bucket> <prefix> <batch.json>\n       marrow query <endpoint> <bucket> <prefix> <query.json>\n       marrow serve --listen <127.0.0.1|0.0.0.0>:<port> --storage s3://<bucket>/<prefix> --endpoint <url>\n")?
     2u8
 }
 
-fn serve_http(config: marrow.s3.Config, prefix: str, port: u16) -> () needs { std.sys.Host } fails { std.sys.IoError, http.RouteConflict } {
+fn serve_http(config: marrow.s3.Config, prefix: str, port: u16, listen_all: bool) -> () needs { std.sys.Host } fails { std.sys.IoError, http.RouteConflict } {
     let runtime = marrow.api.new_state(config.clone(), prefix.clone())
     let app_state = std.sync.Shared.share(runtime)
     let tick_state = std.sync.Shared.share(runtime)
@@ -100,7 +100,7 @@ fn serve_http(config: marrow.s3.Config, prefix: str, port: u16) -> () needs { st
         http.serve_with(
             port,
             http.ServeOptions {
-                addr: http.LOOPBACK
+                addr: if listen_all { http.ANY_ADDR } else { http.LOOPBACK }
                 tick_ms: Option.Some(1000u64)
                 config: http.Config { max_body: 8_388_608u64 }
             },

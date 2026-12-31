@@ -48,6 +48,7 @@ pub layer App(state: std.sync.Shared<std.sync.Mutex<RuntimeState>>): http.App ne
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add_endpoint(http.Endpoint.with_max_body(http.post_route("/v1/write"), MAX_BODY_BYTES), 1u32)?
         b.add_endpoint(http.Endpoint.with_max_body(http.post_route("/v1/query"), MAX_BODY_BYTES), 2u32)?
+        b.add_endpoint(http.Endpoint.with_max_body(http.post_route("/v1/metrics"), MAX_BODY_BYTES), 4u32)?
         b.add_endpoint(http.get_route("/ready"), 3u32)?
     }
 
@@ -57,6 +58,7 @@ pub layer App(state: std.sync.Shared<std.sync.Mutex<RuntimeState>>): http.App ne
             1u32 => handle_write(state, req)
             2u32 => handle_query(state, req)
             3u32 => handle_ready(state)
+            4u32 => handle_metrics(state, req)
             _ => http.Response.status(404u16),
         }
     }
@@ -207,4 +209,58 @@ fn handle_query(state: view std.sync.Shared<std.sync.Mutex<RuntimeState>>, req: 
         http.Response.json(200u16, result)
     })
     response ?? error(429u16, "busy", "another request is active")
+}
+
+fn handle_metrics(state: view std.sync.Shared<std.sync.Mutex<RuntimeState>>, req: http.Request) -> http.Response needs { http.Client, std.sys.Clock } {
+    let response = std.sync.Shared.try_with_mutex<RuntimeState, http.Response>(state, |mut runtime: RuntimeState| -> http.Response {
+        if !runtime.ready || runtime.catalog is .None {
+            return error(503u16, "not_ready", "catalog recovery incomplete")
+        }
+        let raw = req.body_bytes()
+        if raw.len() == 0u64 { return http.Response.status(400u16) }
+        if !protobuf_content_type(req) { return http.Response.status(415u16) }
+        let decoded: Option<Vec<marrow.otlp.MetricBatch>> = try {
+            Option.Some(marrow.otlp.decode_request(raw)?)
+        } catch {
+            proto.Error { at, fault: _ } => return http.Response.text(400u16, "invalid OTLP protobuf at byte ${at}"),
+        }
+        let Some(metrics) = decoded else { return http.Response.text(400u16, "no supported gauge points") }
+        let digest = std.enc.hex_str(std.crypto.sha256(raw))
+        for i in 0u64..metrics.len() {
+            let source = metrics[i]
+            let batch = marrow.model.Batch {
+                batch_id: "otlp-${digest[0..40]}-$i"
+                metric: source.name.clone()
+                samples: source.samples.clone()
+            }
+            let body = std.bytes.of_str(std.json.encode(batch))
+            let outcome = try {
+                marrow.engine.write_batch(runtime.config, runtime.prefix, body.view_of(), batch)?
+            } catch {
+                marrow.engine.Conflict { .. } => return error(409u16, "batch_conflict", "OTLP request conflicts with existing batch"),
+                marrow.engine.InvalidBatch { .. } => return error(400u16, "invalid_request", "OTLP gauge batch violates Marrow constraints"),
+                marrow.engine.Corrupt { .. } | std.NotFound { .. } | std.Malformed { .. } | std.json.Bad { .. } => {
+                    corrupt_data(mut runtime)
+                    return error(500u16, "corrupt_data", "stored telemetry data is corrupt")
+                },
+                http.ClientError.Request { .. } | http.ClientError.Response { .. } | http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken | marrow.s3.StatusError { .. } => {
+                    unavailable(mut runtime)
+                    return error(503u16, "storage_unavailable", "object storage request failed")
+                },
+            }
+            let catalog_option = std.Option.take(mut runtime.catalog)
+            let Some(catalog) = catalog_option else {
+                unavailable(mut runtime)
+                return error(503u16, "not_ready", "catalog recovery incomplete")
+            }
+            runtime.catalog = Option.Some(marrow.catalog.install(move catalog, move outcome.commit))
+        }
+        http.Response.bytes(200u16, Vec.new<u8>()).with_content_type("application/x-protobuf")
+    })
+    response ?? error(429u16, "busy", "another request is active")
+}
+
+fn protobuf_content_type(req: http.Request) -> bool {
+    let Some(raw) = req.header("content-type") else { return false }
+    std.text.eq_ignore_ascii_case(std.text.trim(raw.split(";")[0]), "application/x-protobuf")
 }

@@ -10,7 +10,11 @@ One Blood binary serves numeric gauge samples on loopback. One process owns a de
 marrow serve --listen 127.0.0.1:7400 --storage s3://telemetry/marrow-test --endpoint http://127.0.0.1:9000
 ```
 
-Supply credentials through AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY. Pre-create the bucket. The listener binds loopback only and remains available while recovering; GET /ready returns 503 until recovery succeeds. Transient storage errors during write/query invalidate readiness and trigger recovery retries. A detected corrupt or missing committed object returns 500 and keeps that process unready. An inaccessible bucket must never appear empty. Current implementation caps JSON bodies at 8 MiB and supports only the raw query operation; aggregates remain release-gate work.
+Supply credentials through AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY. Pre-create the bucket. The listener defaults to loopback; `0.0.0.0` is available for an isolated container network. The service remains available while recovering; GET /ready returns 503 until recovery succeeds. Transient storage errors during write/query invalidate readiness and trigger recovery retries. A detected corrupt or missing committed object returns 500 and keeps that process unready. An inaccessible bucket must never appear empty. Current implementation caps JSON bodies at 8 MiB and supports only the raw query operation; aggregates remain release-gate work.
+
+## OTLP metrics ingest
+
+POST `/v1/metrics` accepts OTLP/HTTP protobuf (`Content-Type: application/x-protobuf`) ExportMetricsServiceRequest. First supported subset is numeric gauge data points (`as_double` or `as_int`) with point timestamps and stringifiable resource/datapoint attributes. Timestamps convert from Unix nanoseconds to Marrow Unix milliseconds. Each metric’s points are durably committed through the same immutable batch/block path as JSON writes. Successful requests return an empty protobuf ExportMetricsServiceResponse with HTTP 200. OTLP gRPC, sums, histograms, exponential histograms, and nonnumeric points are unsupported.
 
 ## Write a batch
 
