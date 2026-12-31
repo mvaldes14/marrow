@@ -10,7 +10,7 @@ One Blood binary serves numeric gauge samples on loopback. One process owns a de
 marrow serve --listen 127.0.0.1:7400 --storage s3://telemetry/marrow-test --endpoint http://127.0.0.1:9000
 ```
 
-Supply credentials through AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY. Pre-create the bucket. The listener defaults to loopback; `0.0.0.0` is available for an isolated container network. The service remains available while recovering; GET /ready returns 503 until recovery succeeds. Transient storage errors during write/query invalidate readiness and trigger recovery retries. A detected corrupt or missing committed object returns 500 and keeps that process unready. An inaccessible bucket must never appear empty. Current implementation caps JSON bodies at 8 MiB and supports only the raw query operation; aggregates remain release-gate work.
+Supply credentials through AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY. Pre-create the bucket. For signal-specific storage, use the signal name as prefix (for example, `metrics`), independent of ingest protocol; OTLP metrics use keys such as `metrics/blocks/...` and `metrics/commits/...`. The bucket name is not an object-key directory. The listener defaults to loopback; `0.0.0.0` is available for an isolated container network. The service remains available while recovering; GET /ready returns 503 until recovery succeeds. Transient storage errors during write/query invalidate readiness and trigger recovery retries. A detected corrupt or missing committed object returns 500 and keeps that process unready. An inaccessible bucket must never appear empty. Current implementation caps JSON bodies at 8 MiB and supports only the raw query operation; aggregates remain release-gate work.
 
 ## OTLP metrics ingest
 
