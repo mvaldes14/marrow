@@ -51,7 +51,7 @@ services:
       AWS_ACCESS_KEY_ID: marrow-test
       AWS_SECRET_ACCESS_KEY: marrow-test-secret
       AWS_REGION: us-east-1
-    command: ["serve", "--listen", "0.0.0.0:7400", "--storage", "s3://telemetry/otlp", "--endpoint", "http://minio:9000"]
+    command: ["serve", "--listen", "0.0.0.0:7400", "--storage", "s3://telemetry/metrics", "--endpoint", "http://minio:9000"]
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://127.0.0.1:7400/ready"]
       interval: 2s

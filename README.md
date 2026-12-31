@@ -57,12 +57,12 @@ docker compose up --build --abort-on-container-exit integration
 docker compose down
 ```
 
-Silo API/console bind to host loopback on ports 9000/9001. Marrow accepts numeric gauge metrics over OTLP/HTTP protobuf at `/v1/metrics`. Run OpenTelemetry `telemetrygen` on demand (default 10 generated data points):
+Silo API/console bind to host loopback on ports 9000/9001. Marrow accepts numeric gauge metrics over OTLP/HTTP protobuf at `/v1/metrics`. Compose stores these under the signal prefix `metrics` in bucket `telemetry` (`metrics/blocks/...` and `metrics/commits/...` object keys); `otlp` describes the ingest protocol, not storage layout. Run OpenTelemetry `telemetrygen` on demand (default 10 generated data points):
 
 ```sh
 docker compose --profile telemetry up -d --build marrow-otlp
 docker compose --profile telemetry run --rm telemetrygen metrics --otlp-http --otlp-insecure --otlp-endpoint marrow-otlp:7400 --metrics 10
-docker compose --profile telemetry exec marrow-otlp marrow query http://minio:9000 telemetry otlp /opt/marrow/tests/fixtures/query-otlp-generated.json
+docker compose --profile telemetry exec marrow-otlp marrow query http://minio:9000 telemetry metrics /opt/marrow/tests/fixtures/query-otlp-generated.json
 docker compose --profile telemetry down
 ```
 
