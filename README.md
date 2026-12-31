@@ -1,53 +1,48 @@
 # Marrow
 
-Marrow v0.1 is a single-process numeric gauge store backed only by an S3-compatible bucket. See the project specification and design notes in `docs/`.
+Marrow v0.1 is a single-process numeric gauge store backed only by an S3-compatible bucket. Project contract: `docs/spec.md`; design: `docs/design.md`.
 
 ## Status
 
-Minimal first-gate prototype, pinned to Blood 0.0.27. It implements SigV4 request signing and a CLI probe for conditional PUT, conflict, GET, and paginated LIST against MinIO. Probe leaves three small objects under the supplied prefix. It is not the Marrow HTTP telemetry service; MRW1 decode, commit/recovery, query API, and the 10M restart acceptance run are out of scope for this first gate.
+Minimal durable vertical slice, pinned to Blood 0.0.27. CLI supports a write batch, durable MRW1 block + commit, same-body replay, different-body conflict, process-independent raw range query, label filtering, and deterministic row ordering. Query rebuilds its view from remote commit pages each invocation; no local telemetry state.
 
-Remote behavior is not yet verified here: no MinIO server is running in the current environment. The probe's tests use Blood's HTTP stub. Do not treat this as bucket-durability evidence until it passes against MinIO.
+Not implemented: HTTP service, aggregate operations, readiness/reconciliation state machine, full failure-injection matrix, 10M acceptance run, or broad S3/TLS support. This is an evaluation prototype, not production-ready. SigV4 uses Blood `std.crypto` SHA-256/HMAC, which is unaudited; use only with synthetic data in trusted lab.
 
-## Planned layout
+## Local MinIO run
 
-- `src/api` — bounded HTTP/JSON boundary
-- `src/engine` — serialized operations, readiness, retry reconciliation
-- `src/codec` — deterministic MRW1 block codec
-- `src/store` — object-store interface and implementations
-- `src/catalog` — rebuildable in-memory index
-- `src/query` — pruning, filtering, aggregation
-- `tests/unit` — codec and catalog tests
-- `tests/integration` — MinIO durability and recovery tests
-
-## Contract
-
-Current command is a store probe, not `serve`:
-
-```sh
-AWS_ACCESS_KEY_ID=marrow-test AWS_SECRET_ACCESS_KEY=marrow-test-secret \\
-  ./marrow probe http://127.0.0.1:9000 telemetry marrow-probe-$(date +%s)
-```
-
-Start local MinIO with a disposable data directory and pre-create bucket `telemetry`:
+Pre-create bucket `telemetry`. Example MinIO server and credentials:
 
 ```sh
 MINIO_ROOT_USER=marrow-test MINIO_ROOT_PASSWORD=marrow-test-secret minio server /tmp/marrow-minio
 mc alias set local http://127.0.0.1:9000 marrow-test marrow-test-secret
 mc mb local/telemetry
-blood build marrow.main -o ./marrow
-AWS_ACCESS_KEY_ID=marrow-test AWS_SECRET_ACCESS_KEY=marrow-test-secret \\
-  ./marrow probe http://127.0.0.1:9000 telemetry marrow-probe-$(date +%s)
 ```
 
-Use a fresh prefix per run; probe objects remain in bucket. Probe is HTTP-only; TLS and general S3 interoperability are not implemented or validated.
+Build and run one batch. JSON request remains local input only; durable bytes go to MinIO:
+
+```sh
+blood build marrow.main -o .build/marrow
+export AWS_ACCESS_KEY_ID=marrow-test AWS_SECRET_ACCESS_KEY=marrow-test-secret
+.build/marrow write http://127.0.0.1:9000 telemetry eval-prefix tests/fixtures/write-batch.json
+.build/marrow write http://127.0.0.1:9000 telemetry eval-prefix tests/fixtures/write-batch.json # identical replay
+.build/marrow query http://127.0.0.1:9000 telemetry eval-prefix tests/fixtures/query-raw.json
+```
+
+Use a fresh prefix for each run; objects are immutable and not cleaned up. To exercise write, replay, and query from a fresh working directory:
+
+```sh
+MARROW_BUCKET=telemetry scripts/minio-roundtrip.sh
+```
+
+Commands are `marrow probe`, `marrow write`, and `marrow query`; each takes endpoint, bucket, and prefix. Writes and queries are separate process invocations. Query supports `op: "raw"` only. S3 endpoint is HTTP-only here; TLS and general S3 interoperability are not validated.
 
 ## Development
 
-Blood compiler pin lives in `package.blood`; dependencies are pinned in `package.lock`.
+Blood toolchain pin lives in `package.blood`; dependencies are pinned in `package.lock`.
 
 ```sh
 blood check
 blood test
 blood lint
-blood build marrow.main -o ./marrow
+blood build marrow.main -o .build/marrow
 ```

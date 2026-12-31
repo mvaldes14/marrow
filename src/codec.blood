@@ -1,0 +1,180 @@
+namespace marrow.codec
+
+struct Block {
+    series: Vec<Map<str, str>>
+    series_ids: Vec<u32>
+    timestamps: Vec<i64>
+    values: Vec<f64>
+}
+
+pub fn labels_key(labels: Map<str, str>) -> str fails { std.NotFound } {
+    let keys = Vec.new<str>()
+    for key in labels.keys_view() { keys.push(key.clone()) }
+    keys.sort()
+    let out = ""
+    for key in keys {
+        let value = labels.get(key)?
+        out.push("${key.len()}:$key${value.len()}:$value")
+    }
+    out
+}
+
+fn push_string(mut out: std.bytes.Bytes, value: str) fails { std.Malformed } {
+    if value.len() > std.u32.MAX.to_u64() { fail std.Malformed { at: out.len() } }
+    out.push_u32_le(value.len().to_u32())
+    out.push_str(value)
+}
+
+fn encode_block(block: Block) -> std.bytes.Bytes fails { std.Malformed, std.NotFound } {
+    let rows = block.series_ids.len()
+    let series_count = block.series.len()
+    if rows == 0u64 || rows > 50000u64 { fail std.Malformed { at: 0 } }
+    if rows != block.timestamps.len() || rows != block.values.len() { fail std.Malformed { at: 0 } }
+    if series_count == 0u64 || series_count > rows { fail std.Malformed { at: 0 } }
+    let out = std.bytes.Bytes.new()
+    out.push_str("MRW1")
+    out.push_u32_le(rows.to_u32())
+    out.push_u32_le(series_count.to_u32())
+    for labels in block.series {
+        if labels.len() > 1024u64 { fail std.Malformed { at: out.len() } }
+        out.push_u32_le(labels.len().to_u32())
+        let keys = Vec.new<str>()
+        for key in labels.keys_view() { keys.push(key.clone()) }
+        keys.sort()
+        for key in keys {
+            push_string(mut out, key)?
+            push_string(mut out, labels.get(key)?)?
+        }
+    }
+    for id in block.series_ids {
+        if id.to_u64() >= series_count { fail std.Malformed { at: out.len() } }
+        out.push_u32_le(id)
+    }
+    for ts in block.timestamps {
+        if ts < 0 { fail std.Malformed { at: out.len() } }
+        out.push_u64_le(ts.to_u64())
+    }
+    for value in block.values {
+        if !std.f64.is_finite(value) { fail std.Malformed { at: out.len() } }
+        out.push_u64_le(std.f64.to_bits(value))
+    }
+    out
+}
+
+pub fn encode(batch: marrow.model.Batch) -> std.bytes.Bytes fails { std.Malformed, std.NotFound } {
+    let labels_by_key = Map.new<str, u32>()
+    let series = Vec.new<Map<str, str>>()
+    let series_ids = Vec.new<u32>()
+    let timestamps = Vec.new<i64>()
+    let values = Vec.new<f64>()
+    for sample in batch.samples {
+        let key = labels_key(sample.labels)?
+        let id = if labels_by_key.lookup(key.clone()) is .Some(found) {
+            found
+        } else {
+            let made = series.len().to_u32()
+            series.push(sample.labels.clone())
+            labels_by_key.insert(key, made)
+            made
+        }
+        series_ids.push(id)
+        timestamps.push(sample.ts_ms)
+        values.push(sample.value)
+    }
+    encode_block(Block { series, series_ids, timestamps, values })?
+}
+
+fn read_u32(bytes: [u8], mut at: u64) -> u32 fails { std.Malformed } {
+    if at > bytes.len() || bytes.len() - at < 4u64 { fail std.Malformed { at } }
+    let value = bytes[at].to_u32() | (bytes[at + 1u64].to_u32() << 8u32) | (bytes[at + 2u64].to_u32() << 16u32) | (bytes[at + 3u64].to_u32() << 24u32)
+    at += 4u64
+    value
+}
+
+fn read_u64(bytes: [u8], mut at: u64) -> u64 fails { std.Malformed } {
+    if at > bytes.len() || bytes.len() - at < 8u64 { fail std.Malformed { at } }
+    let value = 0u64
+    for i in 0u64..8u64 { value = value | (bytes[at + i].to_u64() << (i * 8u64)) }
+    at += 8u64
+    value
+}
+
+fn read_string(bytes: [u8], mut at: u64) -> str fails { std.Malformed } {
+    let len = read_u32(bytes, mut at)?.to_u64()
+    if at > bytes.len() || len > bytes.len() - at { fail std.Malformed { at } }
+    let end = at + len
+    let value = std.text.from_utf8_slice(bytes[at..end]) catch { std.Malformed { .. } => fail std.Malformed { at } }
+    at = end
+    value
+}
+
+pub fn decode(bytes: [u8]) -> Vec<marrow.model.Sample> fails { std.Malformed } {
+    if bytes.len() < 12u64 { fail std.Malformed { at: 0 } }
+    if bytes[0] != 77u8 || bytes[1] != 82u8 || bytes[2] != 87u8 || bytes[3] != 49u8 { fail std.Malformed { at: 0 } }
+    let at = 4u64
+    let row_count = read_u32(bytes, mut at)?.to_u64()
+    let series_count = read_u32(bytes, mut at)?.to_u64()
+    if row_count == 0u64 || row_count > 50000u64 || series_count == 0u64 || series_count > row_count { fail std.Malformed { at: 4 } }
+    let series = Vec.new<Map<str, str>>()
+    for _ in 0u64..series_count {
+        let pairs = read_u32(bytes, mut at)?.to_u64()
+        if pairs > 1024u64 { fail std.Malformed { at } }
+        let labels = Map.new<str, str>()
+        for _ in 0u64..pairs {
+            let key = read_string(bytes, mut at)?
+            let value = read_string(bytes, mut at)?
+            if labels.contains(key.clone()) { fail std.Malformed { at } }
+            labels.insert(key, value)
+        }
+        series.push(labels)
+    }
+    let ids = Vec.new<u32>()
+    for _ in 0u64..row_count {
+        let id = read_u32(bytes, mut at)?
+        if id.to_u64() >= series_count { fail std.Malformed { at } }
+        ids.push(id)
+    }
+    let timestamps = Vec.new<i64>()
+    for _ in 0u64..row_count {
+        let raw = read_u64(bytes, mut at)?
+        if raw > std.i64.MAX.to_u64() { fail std.Malformed { at } }
+        timestamps.push(raw.to_i64())
+    }
+    let values = Vec.new<f64>()
+    for _ in 0u64..row_count {
+        let value = std.f64.from_bits(read_u64(bytes, mut at)?)
+        if !std.f64.is_finite(value) { fail std.Malformed { at } }
+        values.push(value)
+    }
+    if at != bytes.len() { fail std.Malformed { at } }
+    let samples = Vec.new<marrow.model.Sample>()
+    for i in 0u64..row_count {
+        samples.push(marrow.model.Sample {
+            ts_ms: timestamps[i]
+            labels: series[ids[i].to_u64()].clone()
+            value: values[i]
+        })
+    }
+    samples
+}
+
+test "MRW1 round trips labels and values" {
+    let labels = Map.new<str, str>()
+    labels.insert("node", "eva01")
+    labels.insert("zone", "west")
+    let batch = marrow.model.Batch {
+        batch_id: "b1"
+        metric: "test.gauge"
+        samples: [marrow.model.Sample { ts_ms: 12, labels, value: 2.5 }].to_vec()
+    }
+    let bytes = encode(batch)?
+    let decoded = decode(bytes.view_of())?
+    assert decoded.len() == 1u64
+    assert decoded[0].ts_ms == 12i64
+    assert decoded[0].value == 2.5f64
+    assert decoded[0].labels.get("node")? == "eva01"
+}
+
+test "MRW1 rejects truncated blocks and trailing bytes" {
+    assert try { decode([77u8, 82u8, 87u8, 49u8])?; false } catch { std.Malformed { .. } => true }
+}

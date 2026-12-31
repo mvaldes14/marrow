@@ -1,0 +1,34 @@
+namespace marrow.json_validation
+
+fn unique_node(node: std.json.DocNode) -> bool {
+    if node.is_object() {
+        let seen = Set.new<str>()
+        let fields = node.fields()
+        while fields.next(node) is .Some(field) {
+            let key = field.key_str()
+            if seen.contains(key.clone()) { return false }
+            seen.insert(key.clone())
+            if !unique_node(field.value) { return false }
+        }
+    } else if node.is_array() {
+        let elems = node.elems()
+        while elems.next(node) is .Some(child) {
+            if !unique_node(child) { return false }
+        }
+    }
+    true
+}
+
+pub fn has_unique_keys(raw: [u8]) -> bool fails { std.json.Bad } {
+    let doc = std.json.Doc.parse_bytes(raw)?
+    unique_node(doc.root())
+}
+
+test "duplicate members are rejected at every nesting depth" {
+    assert !has_unique_keys(std.bytes.of_str("{\"x\":1,\"x\":2}").view_of())?
+    assert !has_unique_keys(std.bytes.of_str("{\"x\":{\"y\":1,\"y\":2}}").view_of())?
+}
+
+test "unique nested members pass" {
+    assert has_unique_keys(std.bytes.of_str("{\"x\":{\"y\":1},\"z\":[{\"q\":2}]}").view_of())?
+}
