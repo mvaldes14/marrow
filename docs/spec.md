@@ -10,7 +10,7 @@ One Blood binary serves numeric gauge samples on loopback. One process owns a de
 marrow serve --listen 127.0.0.1:7400 --storage s3://telemetry/marrow-test --endpoint http://127.0.0.1:9000
 ```
 
-Supply credentials through AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY. Pre-create the bucket. GET /ready returns 503 during catalog recovery or unresolved writes and 200 when requests can proceed. An inaccessible bucket must never appear empty.
+Supply credentials through AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY. Pre-create the bucket. The listener binds loopback only and remains available while recovering; GET /ready returns 503 until recovery succeeds. Storage errors during write/query invalidate readiness and trigger recovery retries. An inaccessible bucket must never appear empty. Current implementation caps JSON bodies at 8 MiB and supports only the raw query operation; aggregates remain release-gate work.
 
 ## Write a batch
 
@@ -36,8 +36,10 @@ POST /v1/write with application/json. Each batch contains one metric across one 
 POST /v1/query with application/json.
 
 ```json
-{"metric":"cpu.utilization","labels":{"node":"eva01"},"start_ms":1000,"end_ms":3000,"op":"avg"}
+{"metric":"cpu.utilization","labels":{"node":"eva01"},"start_ms":1000,"end_ms":3000,"op":"raw"}
 ```
+
+**Current implementation limit:** only `op: "raw"` is available. Aggregate operations below remain part of the v0.1 target, not this minimal service slice.
 
 Match metric exactly and AND all specified label equalities. Extra stored labels are allowed. An empty map matches every series for the metric. Include start and exclude end. Require start_ms < end_ms.
 

@@ -11,6 +11,8 @@ pub fn main() -> u8 needs { std.sys.Host } fails {
     marrow.engine.InvalidBatch,
     marrow.engine.Corrupt,
     marrow.engine.TooManyMatches,
+    std.Overflow,
+    http.RouteConflict,
     std.sys.IoError
 } {
     let args = std.os.args()
@@ -48,9 +50,23 @@ pub fn main() -> u8 needs { std.sys.Host } fails {
         let client = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
         provide { http.DnsLookup, tls.Disabled, http.ClientFetch(client) } {
             let _catalog = marrow.engine.recover(config, prefix)?
-            let result = marrow.engine.write_batch(config, prefix, raw.view_of(), batch)?
-            std.sys.Stdio.write_out("${std.json.encode(result)}\n")?
+            let outcome = marrow.engine.write_batch(config, prefix, raw.view_of(), batch)?
+            std.sys.Stdio.write_out("${std.json.encode(outcome.result)}\n")?
         }
+        return 0u8
+    }
+    if command == "serve" && args.len() == 7u64 && args[1] == "--listen" && args[3] == "--storage" && args[5] == "--endpoint" {
+        let listen = args[2].clone()
+        if !listen.starts_with("127.0.0.1:") { fail marrow.engine.InvalidBatch {} }
+        let port_raw = std.text.parse_u64(listen[10..])?
+        if port_raw == 0u64 || port_raw > 65535u64 { fail marrow.engine.InvalidBatch {} }
+        let storage = args[4].clone()
+        if !storage.starts_with("s3://") { fail marrow.engine.InvalidBatch {} }
+        let location = storage[5..]
+        let parts = location.split_once("/")?
+        if parts.before.is_empty() || parts.after.is_empty() { fail marrow.engine.InvalidBatch {} }
+        let config = make_config(args[6], parts.before)?
+        serve_http(config, parts.after, port_raw.to_u16())?
         return 0u8
     }
     if command == "query" && args.len() == 5u64 {
@@ -68,8 +84,32 @@ pub fn main() -> u8 needs { std.sys.Host } fails {
         }
         return 0u8
     }
-    std.sys.Stdio.write_out("usage: marrow probe <endpoint> <bucket> <prefix>\n       marrow ready <endpoint> <bucket> <prefix>\n       marrow write <endpoint> <bucket> <prefix> <batch.json>\n       marrow query <endpoint> <bucket> <prefix> <query.json>\n")?
+    std.sys.Stdio.write_out("usage: marrow probe <endpoint> <bucket> <prefix>\n       marrow ready <endpoint> <bucket> <prefix>\n       marrow write <endpoint> <bucket> <prefix> <batch.json>\n       marrow query <endpoint> <bucket> <prefix> <query.json>\n       marrow serve --listen 127.0.0.1:<port> --storage s3://<bucket>/<prefix> --endpoint <url>\n")?
     2u8
+}
+
+fn serve_http(config: marrow.s3.Config, prefix: str, port: u16) -> () needs { std.sys.Host } fails { std.sys.IoError, http.RouteConflict } {
+    let runtime = marrow.api.new_state(config.clone(), prefix.clone())
+    let app_state = std.sync.Shared.share(runtime)
+    let tick_state = std.sync.Shared.share(runtime)
+    std.sync.Shared.release_mutex(move runtime)
+    defer std.sync.Shared.release_mutex(move app_state)
+    defer std.sync.Shared.release_mutex(move tick_state)
+    let client = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+    provide { marrow.api.App(app_state), http.DnsLookup, tls.Disabled, http.ClientFetch(client) } {
+        http.serve_with(
+            port,
+            http.ServeOptions {
+                addr: http.LOOPBACK
+                tick_ms: Option.Some(1000u64)
+                config: http.Config { max_body: 8_388_608u64 }
+            },
+            |_ms: u64| -> http.TickAction {
+                let _recovered = marrow.api.recover_if_unready(tick_state)
+                http.TickAction.Continue
+            },
+        )?
+    }
 }
 
 fn make_config(endpoint: str, bucket: str) -> marrow.s3.Config needs { std.sys.Env } fails { std.NotFound } {

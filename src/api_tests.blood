@@ -1,0 +1,38 @@
+namespace marrow.api
+
+test "HTTP API gates traffic on recovery and maps request errors" {
+    let config = marrow.s3.Config {
+        endpoint: "http://minio.local:9000"
+        bucket: "telemetry"
+        aws_region: "us-east-1"
+        access_key: "test"
+        secret_key: "test"
+    }
+    let state = new_state(config, "review")
+    provide { App(state), http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Test } {
+        let initial = http.call(http.Method.Get, "/ready")
+        assert initial.status == 503u16
+
+        std.sync.Shared.with_mutex<RuntimeState, ()>(state, |mut runtime: RuntimeState| {
+            runtime.catalog = Option.Some(marrow.catalog.Catalog { prefix: "review", commits: Vec.new<marrow.model.Commit>() })
+            runtime.ready = true
+        })
+        let ready = http.call(http.Method.Get, "/ready")
+        assert ready.status == 200u16
+
+        let unsupported = http.call(http.Method.Post, "/v1/write", "Content-Type: text/plain", "{}")
+        assert unsupported.status == 415u16
+
+        let malformed = http.call(http.Method.Post, "/v1/query", "Content-Type: application/json", "{")
+        assert malformed.status == 400u16
+
+        let invalid_query = http.call(
+            http.Method.Post,
+            "/v1/query",
+            "Content-Type: application/json",
+            "{\"metric\":\"\",\"labels\":{},\"start_ms\":0,\"end_ms\":1,\"op\":\"sum\"}",
+        )
+        assert invalid_query.status == 400u16
+    }
+    std.sync.Shared.release_mutex(move state)
+}

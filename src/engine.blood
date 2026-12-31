@@ -18,6 +18,12 @@ struct Hit {
     sample: marrow.model.Sample
 }
 
+pub struct WriteOutcome {
+    pub result: marrow.model.WriteResult
+    pub commit: marrow.model.Commit
+    pub created: bool
+}
+
 fn commit_key(prefix: str, batch_id: str) -> str {
     "${prefix}/commits/v1/$batch_id.json"
 }
@@ -116,7 +122,7 @@ pub fn write_batch(
     prefix: str,
     raw: [u8],
     batch: marrow.model.Batch,
-) -> marrow.model.WriteResult needs { http.Client, std.sys.Clock } fails { http.ClientError, http.InvalidHeader, std.NotFound, std.Malformed, std.json.Bad, marrow.s3.StatusError, Conflict, InvalidBatch, Corrupt } {
+) -> WriteOutcome needs { http.Client, std.sys.Clock } fails { http.ClientError, http.InvalidHeader, std.NotFound, std.Malformed, std.json.Bad, marrow.s3.StatusError, Conflict, InvalidBatch, Corrupt } {
     if prefix.is_empty() || prefix.byte(0u64) == 47u8 || prefix.byte(prefix.len() - 1u64) == 47u8 || !valid_batch(batch, raw) { fail InvalidBatch {} }
     let digest = std.enc.hex_str(std.crypto.sha256(raw))
     let encoded = marrow.codec.encode(batch)?
@@ -133,7 +139,11 @@ pub fn write_batch(
             if winner.metric != batch.metric || winner.count != count || winner.min_ms != min_ms || winner.max_ms != max_ms || winner.byte_length != encoded.len() || winner.block_sha256 != block_hash { fail Corrupt {} }
             let stored = marrow.s3.get(config, winner.block_key)?
             if stored.len() != winner.byte_length || std.enc.hex_str(std.crypto.sha256(stored.view_of())) != winner.block_sha256 { fail Corrupt {} }
-            return marrow.model.WriteResult { batch_id: batch.batch_id.clone(), count: winner.count }
+            return WriteOutcome {
+                result: marrow.model.WriteResult { batch_id: batch.batch_id.clone(), count: winner.count }
+                commit: winner
+                created: false
+            }
         }
         fail Conflict {}
     }
@@ -163,9 +173,17 @@ pub fn write_batch(
         if winner.metric != batch.metric || winner.count != count || winner.min_ms != min_ms || winner.max_ms != max_ms || winner.byte_length != encoded.len() || winner.block_sha256 != block_hash { fail Corrupt {} }
         let stored_block = marrow.s3.get(config, winner.block_key)?
         if stored_block.len() != winner.byte_length || std.enc.hex_str(std.crypto.sha256(stored_block.view_of())) != winner.block_sha256 { fail Corrupt {} }
-        return marrow.model.WriteResult { batch_id: batch.batch_id.clone(), count: winner.count }
+        return WriteOutcome {
+            result: marrow.model.WriteResult { batch_id: batch.batch_id.clone(), count: winner.count }
+            commit: winner
+            created: false
+        }
     }
-    marrow.model.WriteResult { batch_id: batch.batch_id.clone(), count }
+    WriteOutcome {
+        result: marrow.model.WriteResult { batch_id: batch.batch_id.clone(), count }
+        commit
+        created: true
+    }
 }
 
 fn matches_labels(query: Map<str, str>, sample: Map<str, str>) -> bool {
@@ -318,7 +336,7 @@ test "write publishes block before commit" {
     let raw = std.bytes.of_str("write-body")
     provide { http.Client.Stub(move cfg), std.sys.Clock.Fixed } {
         let result = write_batch(test_config(), "review", raw.view_of(), test_batch())?
-        assert result.count == 1u32
+        assert result.result.count == 1u32
         let requests = http.ClientStubCtrl.requests()
         assert requests.len() == 3u64
         assert requests[0].method == .Get
@@ -350,7 +368,7 @@ test "orphan block is reused and commit retry completes" {
         .with_route(test_route(.Put, .Exact { path: commit_path }, 201u16, Vec.new<u8>()))
     provide { http.Client.Stub(move second_cfg), std.sys.Clock.Fixed } {
         let result = write_batch(test_config(), "review", raw.view_of(), batch)?
-        assert result.count == 1u32
+        assert result.result.count == 1u32
         assert http.ClientStubCtrl.request_count() == 4u64
     }
 }
