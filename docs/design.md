@@ -1,0 +1,66 @@
+# Marrow v0.1 · Storage design
+
+The bucket contains everything required to discover, validate and read committed batches. RAM holds a rebuildable catalog and bounded request buffers. Marrow never stages telemetry on local disk.
+
+## First integration test
+
+Pin a Blood compiler revision and record it in the repository. Before building HTTP handlers, prove that the chosen S3 client can create an object conditionally, distinguish an existing key, fetch bytes and list through multiple pages against MinIO. Require atomic create-if-absent and consistent reads and listings. If this test fails, keep working against an in-memory test double and mark remote durability unverified.
+
+## Modules
+
+| Module | Responsibility |
+| --- | --- |
+| api | Decode bounded JSON and translate errors into the spec |
+| engine | Serialize operations, manage readiness and reconcile retries |
+| codec | Encode and validate deterministic v1 blocks |
+| store | create_if_absent, get and list_page over a prefix |
+| catalog | Map batch IDs to commits and metric names to time ranges |
+| query | Prune blocks, filter rows and reduce results |
+
+Start with one active request and no waiting queue. Reject excess work with 429 before reading the body. The engine owns catalog updates. Queries cannot race a write.
+
+## Two objects per batch
+
+All keys are relative to the configured prefix. Compute D as lowercase hex SHA-256 of the original request body using a library. Use a deterministic encoder.
+
+- blocks/v1/{batch_id}/{D}.bin holds immutable column data.
+- commits/v1/{batch_id}.json publishes one batch. Store version, batch ID, request digest, metric, minimum and maximum timestamp inclusive, row count, byte length and SHA-256 of the block. Derive the block key from the ID and D.
+
+A commit object is the sole publication point. A block without a commit is invisible. Different payloads for a single ID have different block keys, so a losing retry cannot replace published bytes.
+
+### Block format
+
+Use little-endian fixed-width fields. Write four ASCII bytes MRW1, u32 row count N and u32 series count S. Follow with S label dictionaries in first-seen order. Each dictionary has a u32 pair count and key/value UTF-8 strings sorted by key bytes. Prefix each string with its u32 byte length. Then write three contiguous arrays in input order, N u32 zero-based dictionary IDs, N i64 timestamps and N IEEE 754 float64 values. Metric name lives in the commit.
+
+Verify length and checksum before decoding. Reject unsupported versions, invalid lengths, out-of-range IDs, nonfinite values, mismatched counts or bounds, and trailing bytes. Check arithmetic before allocation. Test round trips and truncated inputs.
+
+## Publication and recovery
+
+1. Validate, hash and check the catalog. Resolve known IDs by digest as specified in Marrow-spec.md.
+2. Encode in RAM and conditionally create the block. If it exists, verify its bytes before reuse.
+3. Conditionally create the commit. On conflict read the winner and compare digests. On ambiguous completion return 503 and suspend normal service until reconciliation. Retry conditional publication of the same commit after verifying the block, or rebuild on restart.
+4. Install the winning commit in RAM exactly once before success. A conflict with a different digest returns 409.
+5. At startup list every page under commits/v1/ and fetch each record. Validate schema, ID against key, digest format, counts and time bounds. Build the catalog before reporting ready. Retry transient failures. Fail closed on malformed metadata. Verify data lazily on read.
+
+| Injected failure | Required observation |
+| --- | --- |
+| Kill before block creation | No rows after restart |
+| Kill after block and before commit | No rows until retry publishes once |
+| Kill after commit and before response | Rows survive and retry adds zero |
+| Drop successful commit response | Same-ID retry converges on one commit |
+| Short page with continuation token | Recovery follows token to completion |
+| Missing or damaged referenced block | Matching query fails visibly |
+| Inaccessible catalog | Readiness remains false |
+
+## Read path
+
+Look up the metric in RAM. Skip blocks with max_ms < start_ms or min_ms >= end_ms. Fetch each candidate once in batch ID order, verify it, select matching series IDs from the dictionary and scan rows in order. Reduce aggregates incrementally. For raw reads retain only matching row references plus required dictionaries up to the result limit. Release unrelated block memory after each scan.
+
+The selective benchmark should fetch one block and zero commit objects after startup. A disjoint range should fetch nothing. Count remote calls and bytes to expose read amplification. Recovery costs one metadata GET per batch plus listing pages. Measure this before adding catalog snapshots.
+
+## Build order
+
+1. Prove the MinIO operations and encode a three-row fixture.
+2. Publish one batch, restart and query it. Exercise the failure matrix.
+3. Add HTTP validation, filters and aggregates.
+4. Run the full fixture and publish measured results alongside the pinned build details.

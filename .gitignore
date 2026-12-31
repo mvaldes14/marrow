@@ -1,0 +1,13 @@
+# Blood build output
+.build/
+build/
+
+# Local environment
+.env
+.env.*
+!.env.example
+
+# Editor / OS
+.DS_Store
+.idea/
+.vscode/

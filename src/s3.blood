@@ -1,0 +1,151 @@
+namespace marrow.s3
+
+@derive(Copy)
+pub struct StatusError { pub status: u16 }
+
+pub struct Page {
+    pub keys: Vec<str>
+    pub continuation: Option<str>
+}
+
+pub struct Config {
+    pub endpoint: str
+    pub bucket: str
+    pub aws_region: str
+    pub access_key: str
+    pub secret_key: str
+}
+
+pub fn host(endpoint: str) -> str {
+    let no_scheme = endpoint.replace("http://", "").replace("https://", "")
+    let parts = no_scheme.split("/")
+    let authority = parts[0].clone()
+    if endpoint.starts_with("http://") && authority.ends_with(":80") {
+        authority[0..authority.len() - 3].clone()
+    } else if endpoint.starts_with("https://") && authority.ends_with(":443") {
+        authority[0..authority.len() - 4].clone()
+    } else {
+        authority
+    }
+}
+
+pub fn object_path(config: Config, key: str) -> str {
+    "/${config.bucket}/$key"
+}
+
+pub fn signed_request(
+    config: Config,
+    method: str,
+    path: str,
+    query: str,
+    move body: Vec<u8>,
+) -> http.ClientResponse needs { http.Client, std.sys.Clock } fails { http.ClientError, http.InvalidHeader } {
+    let target_host = host(config.endpoint)
+    let now = std.time.wall_ns()
+    let signed = marrow.sigv4.sign(marrow.sigv4.SignInput {
+        method: method.clone()
+        path: path.clone()
+        query: query.clone()
+        host: target_host
+        aws_region: config.aws_region.clone()
+        access_key: config.access_key.clone()
+        secret_key: config.secret_key.clone()
+        payload: body.view_of()
+        now_ns: now
+    })
+    let uri = marrow.sigv4.canonical_uri(path)
+    let url = if query.is_empty() { "${config.endpoint}$uri" } else { "${config.endpoint}$uri?$query" }
+    let request = http.ClientRequest.new(
+        if method == "GET" { http.Method.Get } else { http.Method.Put },
+        url,
+    )
+        .with_header("x-amz-content-sha256", signed.payload_hash)?
+        .with_header("x-amz-date", signed.date)?
+        .with_header("authorization", signed.authorization)?
+    let request = if method == "PUT" {
+        request.with_header("if-none-match", "*")?.with_bytes_body(move body)
+    } else {
+        request
+    }
+    http.Client.execute(request)?
+}
+
+pub fn create_if_absent(config: Config, key: str, move body: Vec<u8>) -> bool needs { http.Client, std.sys.Clock } fails { http.ClientError, http.InvalidHeader, StatusError } {
+    let response = signed_request(config, "PUT", object_path(config, key), "", move body)?
+    if response.status == 200 || response.status == 201 { return true }
+    if response.status == 409 || response.status == 412 { return false }
+    fail StatusError { status: response.status }
+}
+
+pub fn get(config: Config, key: str) -> Vec<u8> needs { http.Client, std.sys.Clock } fails { http.ClientError, http.InvalidHeader, std.NotFound, StatusError } {
+    let response = signed_request(config, "GET", object_path(config, key), "", [])?
+    if response.status == 404 { fail std.NotFound {} }
+    if response.status != 200 { fail StatusError { status: response.status } }
+    response.body
+}
+
+pub fn xml_unescape(move text: str) -> str {
+    text.replace("&lt;", "<").replace("&gt;", ">")
+        .replace("&quot;", "\"").replace("&apos;", "'").replace("&amp;", "&")
+}
+
+pub fn tag_text(text: str, name: str) -> Option<str> {
+    let open = "<$name>"
+    let close = "</$name>"
+    try {
+        let start = text.find(open)? + open.len()
+        let end = text.find_from(close, start)?
+        Option.Some(xml_unescape(text[start..end].clone()))
+    } catch { std.NotFound { .. } => Option.None }
+}
+
+pub fn list_page(
+    config: Config,
+    prefix: str,
+    continuation: Option<str>,
+    max_keys: u64,
+) -> Page needs { http.Client, std.sys.Clock } fails { http.ClientError, http.InvalidHeader, StatusError } {
+    let encoded_prefix = ""
+    std.url.encode_component(mut encoded_prefix, prefix)
+    let query = if continuation.is_some() {
+        let token = continuation ?? ""
+        let encoded_token = ""
+        std.url.encode_component(mut encoded_token, token)
+        "continuation-token=$encoded_token&list-type=2&max-keys=${std.text.show(max_keys)}&prefix=$encoded_prefix"
+    } else {
+        "list-type=2&max-keys=${std.text.show(max_keys)}&prefix=$encoded_prefix"
+    }
+    let path = "/${config.bucket}"
+    let response = signed_request(config, "GET", path, query, [])?
+    if response.status != 200 { fail StatusError { status: response.status } }
+    let text = response.body.to_str() catch { std.Malformed { .. } => fail StatusError { status: 500 } }
+    let keys = Vec.new<str>()
+    let pos = 0u64
+    loop {
+        let found = try { text.find_from("<Key>", pos)? } catch { std.NotFound { .. } => break }
+        let start = found + 5u64
+        let end = try { text.find_from("</Key>", start)? } catch { std.NotFound { .. } => break }
+        keys.push(xml_unescape(text[start..end].clone()))
+        pos = end + 6u64
+    }
+    let token = tag_text(text, "NextContinuationToken")
+    Page { keys, continuation: token }
+}
+
+test "XML text entities decode once" {
+    assert xml_unescape("a&amp;b &lt;x&gt; &amp;lt;") == "a&b <x> &lt;"
+}
+
+test "conditional put maps precondition conflict to false" {
+    let config = Config {
+        endpoint: "http://minio.local:9000"
+        bucket: "telemetry"
+        aws_region: "us-east-1"
+        access_key: "minio"
+        secret_key: "miniosecret"
+    }
+    let cfg = http.ClientStubConfig.empty().with_default_reply(http.StubReply.Ok { status: 412, headers: http.ClientHeaders.new(), body: Vec.new<u8>() })
+    provide { http.Client.Stub(move cfg), std.sys.Clock.Fixed } {
+        assert !create_if_absent(config, "marrow-test/blocks/a.bin", [1u8].to_vec())?
+    }
+}
