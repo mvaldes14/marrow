@@ -47,3 +47,9 @@ pub struct WriteResult {
 pub struct QueryResult {
     pub samples: Vec<Sample>
 }
+
+@derive(Copy, std.Json)
+pub struct ReadyResult {
+    pub ready: bool
+    pub commit_count: u64
+}

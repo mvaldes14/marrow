@@ -1,0 +1,14 @@
+namespace marrow.catalog
+
+pub struct Catalog {
+    pub prefix: str
+    pub commits: Vec<marrow.model.Commit>
+}
+
+pub fn count(catalog: Catalog) -> u64 {
+    catalog.commits.len()
+}
+
+pub fn prefix(catalog: Catalog) -> str {
+    catalog.prefix.clone()
+}

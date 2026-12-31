@@ -89,14 +89,131 @@ pub fn xml_unescape(move text: str) -> str {
         .replace("&quot;", "\"").replace("&apos;", "'").replace("&amp;", "&")
 }
 
-pub fn tag_text(text: str, name: str) -> Option<str> {
+fn find_optional(text: str, needle: str, start: u64) -> Option<u64> {
+    try { Option.Some(text.find_from(needle, start)?) } catch { std.NotFound { .. } => Option.None }
+}
+
+fn count_occurrences(text: str, needle: str) -> u64 {
+    let count = 0u64
+    let start = 0u64
+    loop {
+        let .Some(found) = find_optional(text, needle, start) else { break }
+        count += 1u64
+        start = found + needle.len()
+    }
+    count
+}
+
+fn whitespace_only(text: str, start: u64, end: u64) -> bool {
+    for i in start..end {
+        let c = text.byte(i)
+        if c != 32u8 && c != 9u8 && c != 10u8 && c != 13u8 { return false }
+    }
+    true
+}
+
+fn prolog_only(text: str, start: u64, end: u64) -> bool {
+    let pos = start
+    while pos < end {
+        let c = text.byte(pos)
+        if c != 32u8 && c != 9u8 && c != 10u8 && c != 13u8 { break }
+        pos += 1u64
+    }
+    if pos == end { return true }
+    let declaration = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
+    if !text[pos..end].starts_with(declaration) { return false }
+    whitespace_only(text, pos + declaration.len(), end)
+}
+
+fn root_content_range(text: str) -> (u64, u64) fails { StatusError } {
+    let root = "<ListBucketResult"
+    let root_close = "</ListBucketResult>"
+    if count_occurrences(text, root) != 1u64 || count_occurrences(text, root_close) != 1u64 { fail StatusError { status: 500 } }
+    let .Some(root_start) = find_optional(text, root, 0u64) else { fail StatusError { status: 500 } }
+    let after_name = root_start + root.len()
+    if after_name >= text.len() { fail StatusError { status: 500 } }
+    let next = text.byte(after_name)
+    if next != 62u8 && next != 32u8 && next != 9u8 && next != 10u8 && next != 13u8 { fail StatusError { status: 500 } }
+    let .Some(open_end) = find_optional(text, ">", after_name) else { fail StatusError { status: 500 } }
+    let .Some(close_start) = find_optional(text, root_close, open_end + 1u64) else { fail StatusError { status: 500 } }
+    let close_end = close_start + root_close.len()
+    if close_start <= open_end || !prolog_only(text, 0u64, root_start) || !whitespace_only(text, close_end, text.len()) { fail StatusError { status: 500 } }
+    (open_end + 1u64, close_start)
+}
+
+fn extract_tags(text: str, name: str, content_start: u64, content_end: u64) -> Vec<str> fails { StatusError } {
     let open = "<$name>"
     let close = "</$name>"
-    try {
-        let start = text.find(open)? + open.len()
-        let end = text.find_from(close, start)?
-        Option.Some(xml_unescape(text[start..end].clone()))
-    } catch { std.NotFound { .. } => Option.None }
+    let open_count = count_occurrences(text, open)
+    if open_count != count_occurrences(text, close) { fail StatusError { status: 500 } }
+    let values = Vec.new<str>()
+    let pos = content_start
+    for _ in 0u64..open_count {
+        let .Some(open_at) = find_optional(text, open, pos) else { fail StatusError { status: 500 } }
+        if open_at >= content_end { fail StatusError { status: 500 } }
+        if find_optional(text, close, pos) is .Some(early_close) && early_close < open_at { fail StatusError { status: 500 } }
+        let value_start = open_at + open.len()
+        let .Some(close_at) = find_optional(text, close, value_start) else { fail StatusError { status: 500 } }
+        if close_at >= content_end { fail StatusError { status: 500 } }
+        if find_optional(text, open, value_start) is .Some(nested_open) && nested_open < close_at { fail StatusError { status: 500 } }
+        values.push(xml_unescape(text[value_start..close_at].clone()))
+        pos = close_at + close.len()
+    }
+    values
+}
+
+fn count_between(text: str, needle: str, start: u64, end: u64) -> u64 {
+    let count = 0u64
+    let pos = start
+    loop {
+        let .Some(found) = find_optional(text, needle, pos) else { break }
+        if found >= end { break }
+        count += 1u64
+        pos = found + needle.len()
+    }
+    count
+}
+
+fn validate_contents(text: str, content_start: u64, content_end: u64) fails { StatusError } {
+    let contents_open = "<Contents>"
+    let contents_close = "</Contents>"
+    let key_open = "<Key>"
+    let key_close = "</Key>"
+    let contents_count = count_between(text, contents_open, content_start, content_end)
+    if contents_count != count_between(text, contents_close, content_start, content_end) || contents_count != count_between(text, key_open, content_start, content_end) || contents_count != count_between(text, key_close, content_start, content_end) { fail StatusError { status: 500 } }
+    let pos = content_start
+    for _ in 0u64..contents_count {
+        let .Some(contents_at) = find_optional(text, contents_open, pos) else { fail StatusError { status: 500 } }
+        let contents_body = contents_at + contents_open.len()
+        let .Some(contents_end) = find_optional(text, contents_close, contents_body) else { fail StatusError { status: 500 } }
+        let .Some(key_at) = find_optional(text, key_open, contents_body) else { fail StatusError { status: 500 } }
+        if key_at >= contents_end || find_optional(text, key_open, key_at + key_open.len()) is .Some(extra_key) && extra_key < contents_end { fail StatusError { status: 500 } }
+        let key_body = key_at + key_open.len()
+        let .Some(key_end) = find_optional(text, key_close, key_body) else { fail StatusError { status: 500 } }
+        if key_end >= contents_end { fail StatusError { status: 500 } }
+        pos = contents_end + contents_close.len()
+    }
+}
+
+fn parse_list_page(text: str) -> Page fails { StatusError } {
+    let (content_start, content_end) = root_content_range(text)?
+    let keys = extract_tags(text, "Key", content_start, content_end)?
+    let contents = extract_tags(text, "Contents", content_start, content_end)?
+    if contents.len() != keys.len() { fail StatusError { status: 500 } }
+    validate_contents(text, content_start, content_end)?
+    let truncated = extract_tags(text, "IsTruncated", content_start, content_end)?
+    let tokens = extract_tags(text, "NextContinuationToken", content_start, content_end)?
+    if truncated.len() != 1u64 || tokens.len() > 1u64 { fail StatusError { status: 500 } }
+    let continuation: Option<str> = if truncated[0] == "true" {
+        if tokens.is_empty() || tokens[0].is_empty() { fail StatusError { status: 500 } }
+        Option.Some(tokens[0].clone())
+    } else if truncated[0] == "false" {
+        if !tokens.is_empty() { fail StatusError { status: 500 } }
+        Option.None
+    } else {
+        fail StatusError { status: 500 }
+    }
+    Page { keys, continuation }
 }
 
 pub fn list_page(
@@ -119,17 +236,7 @@ pub fn list_page(
     let response = signed_request(config, "GET", path, query, [])?
     if response.status != 200 { fail StatusError { status: response.status } }
     let text = response.body.to_str() catch { std.Malformed { .. } => fail StatusError { status: 500 } }
-    let keys = Vec.new<str>()
-    let pos = 0u64
-    loop {
-        let found = try { text.find_from("<Key>", pos)? } catch { std.NotFound { .. } => break }
-        let start = found + 5u64
-        let end = try { text.find_from("</Key>", start)? } catch { std.NotFound { .. } => break }
-        keys.push(xml_unescape(text[start..end].clone()))
-        pos = end + 6u64
-    }
-    let token = tag_text(text, "NextContinuationToken")
-    Page { keys, continuation: token }
+    parse_list_page(text)?
 }
 
 test "XML text entities decode once" {

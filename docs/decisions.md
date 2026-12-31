@@ -32,6 +32,6 @@ Use Blood for the engine and MinIO as the first integration target. A memory sto
 
 Keep SQL, PromQL, dashboards, distributed execution, replication, multi-tenancy, public network access and production deployment outside this milestone. The first demo is a clean restart with exact data verification.
 
-## 07 · Scan commits per query in the evaluation slice
+## 07 · Recover metadata per CLI invocation
 
-The CLI prototype lists all commit pages on each query instead of adding startup catalog state. This makes a fresh process discover durable batches directly from the bucket and keeps the vertical slice small. It is intentionally not a scale strategy: implement startup catalog recovery before the 10M acceptance run, then prune candidate blocks from RAM metadata.
+Each CLI command lists every commit page and validates metadata before proceeding. Query uses the recovered flat catalog in memory for candidate selection; `ready` reports only after full recovery succeeds. This proves fresh-process discovery without local durable state. It is not a scale strategy: a long-running service should recover once, maintain an indexed catalog, and gate readiness on recovery before the 10M acceptance run.

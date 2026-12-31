@@ -27,6 +27,17 @@ pub fn main() -> u8 needs { std.sys.Host } fails {
         std.sys.Stdio.write_out("MinIO object-store probe passed\n")?
         return 0u8
     }
+    if command == "ready" && args.len() == 4u64 {
+        let config = make_config(args[1].clone(), args[2].clone())?
+        let prefix = args[3].clone()
+        let client = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+        provide { http.DnsLookup, tls.Disabled, http.ClientFetch(client) } {
+            let catalog = marrow.engine.recover(config, prefix)?
+            let result = marrow.model.ReadyResult { ready: true, commit_count: marrow.catalog.count(catalog) }
+            std.sys.Stdio.write_out("${std.json.encode(result)}\n")?
+        }
+        return 0u8
+    }
     if command == "write" && args.len() == 5u64 {
         let config = make_config(args[1].clone(), args[2].clone())?
         let prefix = args[3].clone()
@@ -36,6 +47,7 @@ pub fn main() -> u8 needs { std.sys.Host } fails {
         let batch = std.json.decode<marrow.model.Batch>(text)?
         let client = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
         provide { http.DnsLookup, tls.Disabled, http.ClientFetch(client) } {
+            let _catalog = marrow.engine.recover(config, prefix)?
             let result = marrow.engine.write_batch(config, prefix, raw.view_of(), batch)?
             std.sys.Stdio.write_out("${std.json.encode(result)}\n")?
         }
@@ -50,12 +62,13 @@ pub fn main() -> u8 needs { std.sys.Host } fails {
         let query = std.json.decode<marrow.model.Query>(text)?
         let client = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
         provide { http.DnsLookup, tls.Disabled, http.ClientFetch(client) } {
-            let result = marrow.engine.query_raw(config, prefix, query)?
+            let catalog = marrow.engine.recover(config, prefix)?
+            let result = marrow.engine.query_raw(config, catalog, query)?
             std.sys.Stdio.write_out("${std.json.encode(result)}\n")?
         }
         return 0u8
     }
-    std.sys.Stdio.write_out("usage: marrow probe <endpoint> <bucket> <prefix>\n       marrow write <endpoint> <bucket> <prefix> <batch.json>\n       marrow query <endpoint> <bucket> <prefix> <query.json>\n")?
+    std.sys.Stdio.write_out("usage: marrow probe <endpoint> <bucket> <prefix>\n       marrow ready <endpoint> <bucket> <prefix>\n       marrow write <endpoint> <bucket> <prefix> <batch.json>\n       marrow query <endpoint> <bucket> <prefix> <query.json>\n")?
     2u8
 }
 
