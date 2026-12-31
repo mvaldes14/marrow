@@ -86,6 +86,7 @@ test "known block corruption clears readiness until restart" {
         assert response.status == 500u16
         let ready = http.call(http.Method.Get, "/ready")
         assert ready.status == 503u16
+        assert !recover_if_unready(state)
     }
     std.sync.Shared.release_mutex(move state)
 }
