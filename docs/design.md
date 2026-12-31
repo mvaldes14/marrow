@@ -2,6 +2,10 @@
 
 The bucket contains everything required to discover, validate and read committed batches. RAM holds a rebuildable catalog and bounded request buffers. Marrow never stages telemetry on local disk.
 
+## Current prototype scope
+
+The current evaluation slice is CLI-only. `write` validates one batch, conditionally stores an MRW1 block, then conditionally publishes its commit. `query` lists commit pages and fetches candidate blocks on every invocation, so a fresh process discovers committed data from the bucket without a local catalog. Raw range filtering and stable ordering are implemented. Aggregates, HTTP routes, startup catalog caching/readiness, failure injection, and the 10M acceptance run remain out of scope. `scripts/minio-roundtrip.sh` checks write, identical replay, conflicting replay, and fresh-process raw/filtered query against MinIO.
+
 ## First integration test
 
 Pin a Blood compiler revision and record it in the repository. Before building HTTP handlers, prove that the chosen S3 client can create an object conditionally, distinguish an existing key, fetch bytes and list through multiple pages against MinIO. Require atomic create-if-absent and consistent reads and listings. If this test fails, keep working against an in-memory test double and mark remote durability unverified.

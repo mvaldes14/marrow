@@ -31,3 +31,7 @@ Use an in-memory catalog and full candidate GETs. This keeps the first decoder s
 Use Blood for the engine and MinIO as the first integration target. A memory store supports fault injection only. A filesystem backend is deferred because it cannot prove bucket-only recovery. Do not claim general S3 interoperability until tested separately.
 
 Keep SQL, PromQL, dashboards, distributed execution, replication, multi-tenancy, public network access and production deployment outside this milestone. The first demo is a clean restart with exact data verification.
+
+## 07 · Scan commits per query in the evaluation slice
+
+The CLI prototype lists all commit pages on each query instead of adding startup catalog state. This makes a fresh process discover durable batches directly from the bucket and keeps the vertical slice small. It is intentionally not a scale strategy: implement startup catalog recovery before the 10M acceptance run, then prune candidate blocks from RAM metadata.

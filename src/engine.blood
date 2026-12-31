@@ -1,0 +1,292 @@
+namespace marrow.engine
+
+@derive(Copy)
+pub struct Conflict {}
+
+@derive(Copy)
+pub struct InvalidBatch {}
+
+@derive(Copy)
+pub struct Corrupt {}
+
+@derive(Copy)
+pub struct TooManyMatches {}
+
+struct Hit {
+    batch_id: str
+    position: u32
+    sample: marrow.model.Sample
+}
+
+fn commit_key(prefix: str, batch_id: str) -> str {
+    "${prefix}/commits/v1/$batch_id.json"
+}
+
+fn block_key(prefix: str, batch_id: str, digest: str) -> str {
+    "${prefix}/blocks/v1/$batch_id/$digest.bin"
+}
+
+fn valid_id(batch_id: str) -> bool {
+    if batch_id.len() == 0u64 || batch_id.len() > 64u64 { return false }
+    for i in 0u64..batch_id.len() {
+        let c = batch_id.byte(i)
+        let valid = (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || (c >= 48u8 && c <= 57u8) || c == 95u8 || c == 45u8
+        if !valid { return false }
+    }
+    true
+}
+
+fn valid_digest(digest: str) -> bool {
+    if digest.len() != 64u64 { return false }
+    for i in 0u64..digest.len() {
+        let c = digest.byte(i)
+        if !((c >= 48u8 && c <= 57u8) || (c >= 97u8 && c <= 102u8)) { return false }
+    }
+    true
+}
+
+fn valid_commit(commit: marrow.model.Commit, prefix: str) -> bool {
+    commit.version == 1u32 && valid_id(commit.batch_id) && valid_digest(commit.request_digest) &&
+        valid_digest(commit.block_sha256) && !commit.metric.is_empty() && commit.byte_length > 0u64 && commit.count > 0u32 && commit.min_ms >= 0 &&
+        commit.min_ms <= commit.max_ms && commit.block_key == block_key(prefix, commit.batch_id, commit.request_digest)
+}
+
+fn valid_labels(labels: Map<str, str>) -> bool {
+    for key in labels.keys_view() {
+        if key.is_empty() { return false }
+    }
+    true
+}
+
+fn batch_bounds(samples: Vec<marrow.model.Sample>) -> (i64, i64) {
+    let min_ms = samples[0].ts_ms
+    let max_ms = samples[0].ts_ms
+    for sample in samples {
+        if sample.ts_ms < min_ms { min_ms = sample.ts_ms }
+        if sample.ts_ms > max_ms { max_ms = sample.ts_ms }
+    }
+    (min_ms, max_ms)
+}
+
+fn valid_batch(batch: marrow.model.Batch, raw: [u8]) -> bool {
+    if raw.len() == 0u64 || raw.len() > 8_388_608u64 { return false }
+    if !valid_id(batch.batch_id) { return false }
+    if batch.metric.is_empty() || batch.samples.is_empty() || batch.samples.len() > 50000u64 { return false }
+    for sample in batch.samples {
+        if sample.ts_ms < 0 || !std.f64.is_finite(sample.value) { return false }
+        if !valid_labels(sample.labels) { return false }
+    }
+    true
+}
+
+fn decode_commit(bytes: Vec<u8>) -> marrow.model.Commit fails { std.Malformed, std.json.Bad } {
+    if !marrow.json_validation.has_unique_keys(bytes.view_of())? { fail std.Malformed { at: 0 } }
+    let text = std.text.from_utf8_slice(bytes.view_of())?
+    std.json.decode<marrow.model.Commit>(text)?
+}
+
+pub fn write_batch(
+    config: marrow.s3.Config,
+    prefix: str,
+    raw: [u8],
+    batch: marrow.model.Batch,
+) -> marrow.model.WriteResult needs { http.Client, std.sys.Clock } fails { http.ClientError, http.InvalidHeader, std.NotFound, std.Malformed, std.json.Bad, marrow.s3.StatusError, Conflict, InvalidBatch, Corrupt } {
+    if prefix.is_empty() || prefix.byte(0u64) == 47u8 || prefix.byte(prefix.len() - 1u64) == 47u8 || !valid_batch(batch, raw) { fail InvalidBatch {} }
+    let digest = std.enc.hex_str(std.crypto.sha256(raw))
+    let encoded = marrow.codec.encode(batch)?
+    let block_hash = std.enc.hex_str(std.crypto.sha256(encoded.view_of()))
+    let (min_ms, max_ms) = batch_bounds(batch.samples)
+    let count = batch.samples.len().to_u32()
+    let commit_key = commit_key(prefix, batch.batch_id)
+    let existing: Option<Vec<u8>> = try { Option.Some(marrow.s3.get(config, commit_key)?) } catch { std.NotFound { .. } => Option.None, _ => ? }
+    if existing is .Some(bytes) {
+        let winner = decode_commit(bytes)?
+        if !valid_commit(winner, prefix) { fail Corrupt {} }
+        if winner.batch_id == batch.batch_id && winner.request_digest == digest {
+            if winner.metric != batch.metric || winner.count != count || winner.min_ms != min_ms || winner.max_ms != max_ms || winner.byte_length != encoded.len() || winner.block_sha256 != block_hash { fail Corrupt {} }
+            let stored = marrow.s3.get(config, winner.block_key)?
+            if stored.len() != winner.byte_length || std.enc.hex_str(std.crypto.sha256(stored.view_of())) != winner.block_sha256 { fail Corrupt {} }
+            return marrow.model.WriteResult { batch_id: batch.batch_id.clone(), count: winner.count }
+        }
+        fail Conflict {}
+    }
+    let block_key = block_key(prefix, batch.batch_id, digest)
+    if !marrow.s3.create_if_absent(config, block_key, encoded.clone().into_vec())? {
+        let stored = marrow.s3.get(config, block_key)?
+        if stored.len() != encoded.len() || std.enc.hex_str(std.crypto.sha256(stored.view_of())) != block_hash { fail Corrupt {} }
+    }
+    let commit = marrow.model.Commit {
+        version: 1u32
+        batch_id: batch.batch_id.clone()
+        request_digest: digest.clone()
+        metric: batch.metric.clone()
+        min_ms
+        max_ms
+        count
+        block_key: block_key.clone()
+        byte_length: encoded.len()
+        block_sha256: block_hash.clone()
+    }
+    let commit_bytes = std.bytes.of_str(std.json.encode(commit))
+    if !marrow.s3.create_if_absent(config, commit_key, commit_bytes)? {
+        let stored = marrow.s3.get(config, commit_key)?
+        let winner = decode_commit(stored)?
+        if !valid_commit(winner, prefix) { fail Corrupt {} }
+        if winner.batch_id != batch.batch_id || winner.request_digest != digest { fail Conflict {} }
+        if winner.metric != batch.metric || winner.count != count || winner.min_ms != min_ms || winner.max_ms != max_ms || winner.byte_length != encoded.len() || winner.block_sha256 != block_hash { fail Corrupt {} }
+        let stored_block = marrow.s3.get(config, winner.block_key)?
+        if stored_block.len() != winner.byte_length || std.enc.hex_str(std.crypto.sha256(stored_block.view_of())) != winner.block_sha256 { fail Corrupt {} }
+        return marrow.model.WriteResult { batch_id: batch.batch_id.clone(), count: winner.count }
+    }
+    marrow.model.WriteResult { batch_id: batch.batch_id.clone(), count }
+}
+
+fn matches_labels(query: Map<str, str>, sample: Map<str, str>) -> bool {
+    for (key, value) in query.entries() {
+        if sample.lookup(key.clone()) != Option.Some(value.clone()) { return false }
+    }
+    true
+}
+
+fn hit_before(a: Hit, b: Hit) -> bool {
+    if a.sample.ts_ms != b.sample.ts_ms { return a.sample.ts_ms < b.sample.ts_ms }
+    if a.batch_id != b.batch_id { return a.batch_id < b.batch_id }
+    a.position < b.position
+}
+
+pub fn query_raw(
+    config: marrow.s3.Config,
+    prefix: str,
+    query: marrow.model.Query,
+) -> marrow.model.QueryResult needs { http.Client, std.sys.Clock } fails { http.ClientError, http.InvalidHeader, std.NotFound, std.Malformed, std.json.Bad, marrow.s3.StatusError, InvalidBatch, Corrupt, TooManyMatches } {
+    if prefix.is_empty() || prefix.byte(0u64) == 47u8 || prefix.byte(prefix.len() - 1u64) == 47u8 || query.metric.is_empty() || query.start_ms < 0 || query.start_ms >= query.end_ms || query.op != "raw" || !valid_labels(query.labels) { fail InvalidBatch {} }
+    let hits = Vec.new<Hit>()
+    let continuation: Option<str> = Option.None
+    loop {
+        let page = marrow.s3.list_page(config, "${prefix}/commits/v1/", continuation, 1000u64)?
+        for key in page.keys {
+            let commit = decode_commit(marrow.s3.get(config, key)?)?
+            if !valid_commit(commit, prefix) || key != commit_key(prefix, commit.batch_id) { fail Corrupt {} }
+            if commit.metric == query.metric && commit.max_ms >= query.start_ms && commit.min_ms < query.end_ms {
+                let block = marrow.s3.get(config, commit.block_key)?
+                if block.len() != commit.byte_length || std.enc.hex_str(std.crypto.sha256(block.view_of())) != commit.block_sha256 { fail Corrupt {} }
+                let samples = marrow.codec.decode(block.view_of())?
+                if samples.len() != commit.count.to_u64() || samples.is_empty() { fail Corrupt {} }
+                let min_ms = samples[0].ts_ms
+                let max_ms = samples[0].ts_ms
+                for sample in samples {
+                    if sample.ts_ms < min_ms { min_ms = sample.ts_ms }
+                    if sample.ts_ms > max_ms { max_ms = sample.ts_ms }
+                }
+                if min_ms != commit.min_ms || max_ms != commit.max_ms { fail Corrupt {} }
+                for i in 0u64..samples.len() {
+                    let sample = samples[i].clone()
+                    if sample.ts_ms >= query.start_ms && sample.ts_ms < query.end_ms && matches_labels(query.labels, sample.labels) {
+                        if hits.len() >= 10000u64 { fail TooManyMatches {} }
+                        let hit = Hit { batch_id: commit.batch_id.clone(), position: i.to_u32(), sample }
+                        let insert_at = hits.len()
+                        for j in 0u64..hits.len() {
+                            if hit_before(hit, hits[j]) { insert_at = j; break }
+                        }
+                        hits.insert(insert_at, move hit)?
+                    }
+                }
+            }
+        }
+        let .Some(token) = page.continuation else { break }
+        continuation = Option.Some(token)
+    }
+    let output = Vec.new<marrow.model.Sample>()
+    for hit in hits { output.push(hit.sample.clone()) }
+    marrow.model.QueryResult { samples: output }
+}
+
+priv fn test_route(method: http.Method, move matcher: http.StubMatch, status: u16, move body: Vec<u8>) -> http.StubRoute {
+    http.StubRoute {
+        method: Option.Some(method)
+        matcher
+        reply: http.StubReply.Ok { status, headers: http.ClientHeaders.new(), body }
+    }
+}
+
+priv fn test_config() -> marrow.s3.Config {
+    marrow.s3.Config {
+        endpoint: "http://minio.local:9000"
+        bucket: "telemetry"
+        aws_region: "us-east-1"
+        access_key: "test"
+        secret_key: "secret"
+    }
+}
+
+priv fn test_batch() -> marrow.model.Batch {
+    marrow.model.Batch {
+        batch_id: "batch-1"
+        metric: "test.gauge"
+        samples: [marrow.model.Sample { ts_ms: 1, labels: Map.new<str, str>(), value: 1.0 }].to_vec()
+    }
+}
+
+test "write publishes block before commit" {
+    let commit_path = "/telemetry/review/commits/v1/batch-1.json"
+    let block_prefix = "/telemetry/review/blocks/v1/batch-1/"
+    let cfg = http.ClientStubConfig.empty()
+        .with_route(test_route(.Get, .Exact { path: commit_path.clone() }, 404u16, Vec.new<u8>()))
+        .with_route(test_route(.Put, .Prefix { prefix: block_prefix }, 201u16, Vec.new<u8>()))
+        .with_route(test_route(.Put, .Exact { path: commit_path }, 201u16, Vec.new<u8>()))
+    let raw = std.bytes.of_str("write-body")
+    provide { http.Client.Stub(move cfg), std.sys.Clock.Fixed } {
+        let result = write_batch(test_config(), "review", raw.view_of(), test_batch())?
+        assert result.count == 1u32
+        let requests = http.ClientStubCtrl.requests()
+        assert requests.len() == 3u64
+        assert requests[0].method == .Get
+        assert requests[1].method == .Put
+        assert requests[1].url.contains("/blocks/v1/")
+        assert requests[2].method == .Put
+        assert requests[2].url.ends_with("/commits/v1/batch-1.json")
+    }
+}
+
+test "orphan block is reused and commit retry completes" {
+    let commit_path = "/telemetry/review/commits/v1/batch-1.json"
+    let block_prefix = "/telemetry/review/blocks/v1/batch-1/"
+    let batch = test_batch()
+    let raw = std.bytes.of_str("write-body")
+    let block = marrow.codec.encode(batch)?
+    let first_cfg = http.ClientStubConfig.empty()
+        .with_route(test_route(.Get, .Exact { path: commit_path.clone() }, 404u16, Vec.new<u8>()))
+        .with_route(test_route(.Put, .Prefix { prefix: block_prefix.clone() }, 201u16, Vec.new<u8>()))
+        .with_route(test_route(.Put, .Exact { path: commit_path.clone() }, 500u16, Vec.new<u8>()))
+    provide { http.Client.Stub(move first_cfg), std.sys.Clock.Fixed } {
+        let failed = try { write_batch(test_config(), "review", raw.view_of(), batch)?; false } catch { marrow.s3.StatusError { status: 500u16 } => true, _ => ? }
+        assert failed
+    }
+    let second_cfg = http.ClientStubConfig.empty()
+        .with_route(test_route(.Get, .Exact { path: commit_path.clone() }, 404u16, Vec.new<u8>()))
+        .with_route(test_route(.Put, .Prefix { prefix: block_prefix.clone() }, 412u16, Vec.new<u8>()))
+        .with_route(test_route(.Get, .Prefix { prefix: block_prefix }, 200u16, block.clone().into_vec()))
+        .with_route(test_route(.Put, .Exact { path: commit_path }, 201u16, Vec.new<u8>()))
+    provide { http.Client.Stub(move second_cfg), std.sys.Clock.Fixed } {
+        let result = write_batch(test_config(), "review", raw.view_of(), batch)?
+        assert result.count == 1u32
+        assert http.ClientStubCtrl.request_count() == 4u64
+    }
+}
+
+test "corrupt existing block prevents commit publication" {
+    let commit_path = "/telemetry/review/commits/v1/batch-1.json"
+    let block_prefix = "/telemetry/review/blocks/v1/batch-1/"
+    let cfg = http.ClientStubConfig.empty()
+        .with_route(test_route(.Get, .Exact { path: commit_path }, 404u16, Vec.new<u8>()))
+        .with_route(test_route(.Put, .Prefix { prefix: block_prefix.clone() }, 412u16, Vec.new<u8>()))
+        .with_route(test_route(.Get, .Prefix { prefix: block_prefix }, 200u16, std.bytes.of_str("corrupt")))
+    let raw = std.bytes.of_str("write-body")
+    provide { http.Client.Stub(move cfg), std.sys.Clock.Fixed } {
+        let failed = try { write_batch(test_config(), "review", raw.view_of(), test_batch())?; false } catch { Corrupt { .. } => true, _ => ? }
+        assert failed
+        let requests = http.ClientStubCtrl.requests()
+        assert requests.len() == 3u64
+        for request in requests { assert request.method != .Put || !request.url.ends_with("/commits/v1/batch-1.json") }
+    }
+}

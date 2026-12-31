@@ -1,30 +1,74 @@
 namespace marrow
 
-pub fn main() -> u8 needs { std.sys.Host } fails { http.ClientError, http.InvalidHeader, std.NotFound, marrow.s3.StatusError, std.sys.IoError } {
+pub fn main() -> u8 needs { std.sys.Host } fails {
+    http.ClientError,
+    http.InvalidHeader,
+    std.NotFound,
+    std.Malformed,
+    std.json.Bad,
+    marrow.s3.StatusError,
+    marrow.engine.Conflict,
+    marrow.engine.InvalidBatch,
+    marrow.engine.Corrupt,
+    marrow.engine.TooManyMatches,
+    std.sys.IoError
+} {
     let args = std.os.args()
-    if args.len() != 4 || args[0] != "probe" {
-        std.sys.Stdio.write_out("usage: marrow probe <endpoint> <bucket> <prefix>\n")?
-        return 2u8
+    let command = args.get_cloned(0u64) ?? ""
+    if command == "probe" && args.len() == 4u64 {
+        let config = make_config(args[1].clone(), args[2].clone())?
+        let prefix = args[3].clone()
+        provide { http.DnsLookup, tls.Disabled, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+            if !run_probe(config, prefix)? {
+                std.sys.Stdio.write_out("MinIO probe failed\n")?
+                return 1u8
+            }
+        }
+        std.sys.Stdio.write_out("MinIO object-store probe passed\n")?
+        return 0u8
     }
+    if command == "write" && args.len() == 5u64 {
+        let config = make_config(args[1].clone(), args[2].clone())?
+        let prefix = args[3].clone()
+        let raw = std.sys.Fs.read(args[4])?
+        if raw.len() > 8_388_608u64 || !marrow.json_validation.has_unique_keys(raw.view_of())? { fail marrow.engine.InvalidBatch {} }
+        let text = std.text.from_utf8_slice(raw.view_of())?
+        let batch = std.json.decode<marrow.model.Batch>(text)?
+        let client = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+        provide { http.DnsLookup, tls.Disabled, http.ClientFetch(client) } {
+            let result = marrow.engine.write_batch(config, prefix, raw.view_of(), batch)?
+            std.sys.Stdio.write_out("${std.json.encode(result)}\n")?
+        }
+        return 0u8
+    }
+    if command == "query" && args.len() == 5u64 {
+        let config = make_config(args[1].clone(), args[2].clone())?
+        let prefix = args[3].clone()
+        let raw = std.sys.Fs.read(args[4])?
+        if raw.len() > 8_388_608u64 || !marrow.json_validation.has_unique_keys(raw.view_of())? { fail marrow.engine.InvalidBatch {} }
+        let text = std.text.from_utf8_slice(raw.view_of())?
+        let query = std.json.decode<marrow.model.Query>(text)?
+        let client = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+        provide { http.DnsLookup, tls.Disabled, http.ClientFetch(client) } {
+            let result = marrow.engine.query_raw(config, prefix, query)?
+            std.sys.Stdio.write_out("${std.json.encode(result)}\n")?
+        }
+        return 0u8
+    }
+    std.sys.Stdio.write_out("usage: marrow probe <endpoint> <bucket> <prefix>\n       marrow write <endpoint> <bucket> <prefix> <batch.json>\n       marrow query <endpoint> <bucket> <prefix> <query.json>\n")?
+    2u8
+}
+
+fn make_config(endpoint: str, bucket: str) -> marrow.s3.Config needs { std.sys.Env } fails { std.NotFound } {
     let access_key = std.sys.Env.var("AWS_ACCESS_KEY_ID") ?? fail std.NotFound {}
     let secret_key = std.sys.Env.var("AWS_SECRET_ACCESS_KEY") ?? fail std.NotFound {}
-    let config = marrow.s3.Config {
-        endpoint: args[1].clone()
-        bucket: args[2].clone()
+    marrow.s3.Config {
+        endpoint: endpoint.clone()
+        bucket: bucket.clone()
         aws_region: std.sys.Env.var("AWS_REGION") ?? "us-east-1"
         access_key
         secret_key
     }
-    let prefix = args[3].clone()
-    let client_config = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
-    provide { http.DnsLookup, tls.Disabled, http.ClientFetch(client_config) } {
-        if !run_probe(config, prefix)? {
-            std.sys.Stdio.write_out("MinIO probe failed\n")?
-            return 1u8
-        }
-    }
-    std.sys.Stdio.write_out("MinIO object-store probe passed\n")?
-    0u8
 }
 
 pub fn run_probe(config: marrow.s3.Config, prefix: str) -> bool needs { http.Client, std.sys.Clock } fails { http.ClientError, http.InvalidHeader, std.NotFound, marrow.s3.StatusError } {

@@ -1,0 +1,49 @@
+namespace marrow.model
+
+@derive(std.Json)
+pub struct Sample {
+    pub ts_ms: i64
+    pub labels: Map<str, str>
+    pub value: f64
+}
+
+@derive(std.Json)
+pub struct Batch {
+    pub batch_id: str
+    pub metric: str
+    pub samples: Vec<Sample>
+}
+
+@derive(std.Json)
+pub struct Query {
+    pub metric: str
+    pub labels: Map<str, str>
+    pub start_ms: i64
+    pub end_ms: i64
+    pub op: str
+}
+
+@derive(std.Json)
+pub struct Commit {
+    pub version: u32
+    pub batch_id: str
+    pub request_digest: str
+    pub metric: str
+    pub min_ms: i64
+    pub max_ms: i64
+    pub count: u32
+    pub block_key: str
+    pub byte_length: u64
+    pub block_sha256: str
+}
+
+@derive(std.Json)
+pub struct WriteResult {
+    pub batch_id: str
+    pub count: u32
+}
+
+@derive(std.Json)
+pub struct QueryResult {
+    pub samples: Vec<Sample>
+}

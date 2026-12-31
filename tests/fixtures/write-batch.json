@@ -1,0 +1,1 @@
+{"batch_id":"batch-001","metric":"demo.gauge","samples":[{"ts_ms":3000,"labels":{"node":"a"},"value":3.5},{"ts_ms":1000,"labels":{"node":"a"},"value":1.5},{"ts_ms":2000,"labels":{"node":"b"},"value":2.5}]}
