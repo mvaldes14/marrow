@@ -1,0 +1,72 @@
+namespace marrow.sigv4
+
+pub struct Headers {
+    pub date: str
+    pub payload_hash: str
+    pub authorization: str
+}
+
+pub struct SignInput {
+    pub method: str
+    pub path: str
+    pub query: str
+    pub host: str
+    pub aws_region: str
+    pub access_key: str
+    pub secret_key: str
+    pub payload: [u8]
+    pub now_ns: i64
+}
+
+pub fn canonical_uri(path: str) -> str {
+    let out = ""
+    let first = true
+    for part in path.split("/") {
+        if !first { out.push("/") }
+        std.url.encode_component(mut out, part)
+        first = false
+    }
+    out
+}
+
+pub fn sign(input: SignInput) -> Headers {
+    let stamp = std.time.Timestamp { ns: input.now_ns }
+    let dt = std.time.utc(stamp)
+    let amz_date = std.time.format_civil(dt, "%Y%m%dT%H%M%SZ")
+    let short_date = std.time.format_civil(dt, "%Y%m%d")
+    let payload_hash = std.enc.hex_str(std.crypto.sha256(input.payload))
+    let signed_headers = "host;x-amz-content-sha256;x-amz-date"
+    let canonical_path = canonical_uri(input.path)
+    let canonical_headers = "host:${input.host}\nx-amz-content-sha256:$payload_hash\nx-amz-date:$amz_date\n"
+    let canonical_request = "${input.method}\n$canonical_path\n${input.query}\n$canonical_headers\n$signed_headers\n$payload_hash"
+    let scope = "$short_date/${input.aws_region}/s3/aws4_request"
+    let string_to_sign = "AWS4-HMAC-SHA256\n$amz_date\n$scope\n${std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(canonical_request)))}"
+    let date_key = std.crypto.hmac_sha256(std.bytes.of_str("AWS4${input.secret_key}"), std.bytes.of_str(short_date))
+    let region_key = std.crypto.hmac_sha256(date_key, std.bytes.of_str(input.aws_region))
+    let service_key = std.crypto.hmac_sha256(region_key, std.bytes.of_str("s3"))
+    let signing_key = std.crypto.hmac_sha256(service_key, std.bytes.of_str("aws4_request"))
+    let signature = std.enc.hex_str(std.crypto.hmac_sha256(signing_key, std.bytes.of_str(string_to_sign)))
+    let authorization = "AWS4-HMAC-SHA256 Credential=${input.access_key}/$scope, SignedHeaders=$signed_headers, Signature=$signature"
+    Headers { date: amz_date, payload_hash, authorization }
+}
+
+test "canonical URI escapes components and preserves separators" {
+    assert canonical_uri("/bucket/a b/c&d") == "/bucket/a%20b/c%26d"
+}
+
+test "signing derives stable authorization for fixed clock" {
+    let headers = sign(SignInput {
+        method: "GET"
+        path: "/bucket/key"
+        query: ""
+        host: "localhost:9000"
+        aws_region: "us-east-1"
+        access_key: "minio"
+        secret_key: "miniosecret"
+        payload: []
+        now_ns: 1700000000000000000i64
+    })
+    assert headers.date == "20231114T221320Z"
+    assert headers.payload_hash == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    assert headers.authorization.starts_with("AWS4-HMAC-SHA256 Credential=minio/20231114/us-east-1/s3/aws4_request")
+}

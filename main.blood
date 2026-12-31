@@ -1,0 +1,53 @@
+namespace marrow
+
+pub fn main() -> u8 needs { std.sys.Host } fails { http.ClientError, http.InvalidHeader, std.NotFound, marrow.s3.StatusError, std.sys.IoError } {
+    let args = std.os.args()
+    if args.len() != 4 || args[0] != "probe" {
+        std.sys.Stdio.write_out("usage: marrow probe <endpoint> <bucket> <prefix>\n")?
+        return 2u8
+    }
+    let access_key = std.sys.Env.var("AWS_ACCESS_KEY_ID") ?? fail std.NotFound {}
+    let secret_key = std.sys.Env.var("AWS_SECRET_ACCESS_KEY") ?? fail std.NotFound {}
+    let config = marrow.s3.Config {
+        endpoint: args[1].clone()
+        bucket: args[2].clone()
+        aws_region: std.sys.Env.var("AWS_REGION") ?? "us-east-1"
+        access_key
+        secret_key
+    }
+    let prefix = args[3].clone()
+    let client_config = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+    provide { http.DnsLookup, tls.Disabled, http.ClientFetch(client_config) } {
+        if !run_probe(config, prefix)? {
+            std.sys.Stdio.write_out("MinIO probe failed\n")?
+            return 1u8
+        }
+    }
+    std.sys.Stdio.write_out("MinIO object-store probe passed\n")?
+    0u8
+}
+
+pub fn run_probe(config: marrow.s3.Config, prefix: str) -> bool needs { http.Client, std.sys.Clock } fails { http.ClientError, http.InvalidHeader, std.NotFound, marrow.s3.StatusError } {
+    let first_key = "$prefix/probe-a"
+    let second_key = "$prefix/probe-b"
+    let third_key = "$prefix/probe-c"
+    let body = std.bytes.of_str("marrow-minio-probe-v1")
+    if !marrow.s3.create_if_absent(config, first_key, body.clone())? { return false }
+    if marrow.s3.create_if_absent(config, first_key, body.clone())? { return false }
+    if marrow.s3.get(config, first_key)? != body { return false }
+    if !marrow.s3.create_if_absent(config, second_key, body.clone())? { return false }
+    if !marrow.s3.create_if_absent(config, third_key, body.clone())? { return false }
+    let keys = Vec.new<str>()
+    let continuation: Option<str> = Option.None
+    let page_count = 0u64
+    loop {
+        let page = marrow.s3.list_page(config, "$prefix/probe-", continuation, 1)?
+        for key in page.keys { keys.push(key.clone()) }
+        page_count += 1
+        if page_count > 8 { return false }
+        let .Some(token) = page.continuation else { break }
+        continuation = Option.Some(token)
+    }
+    keys.sort()
+    keys == [first_key, second_key, third_key].to_vec()
+}

@@ -1,0 +1,37 @@
+namespace marrow.s3
+
+test "list page reads keys and continuation token" {
+    let config = Config {
+        endpoint: "http://minio.local:9000"
+        bucket: "telemetry"
+        aws_region: "us-east-1"
+        access_key: "minio"
+        secret_key: "miniosecret"
+    }
+    let body = std.bytes.of_str("<ListBucketResult><Contents><Key>test/a</Key></Contents><NextContinuationToken>next-page</NextContinuationToken></ListBucketResult>")
+    let reply = http.StubReply.Ok { status: 200, headers: http.ClientHeaders.new(), body }
+    let cfg = http.ClientStubConfig.empty().with_default_reply(move reply)
+    provide { http.Client.Stub(move cfg), std.sys.Clock.Fixed } {
+        let page = list_page(config, "test/", Option.None, 1)?
+        assert page.keys == ["test/a"].to_vec()
+        assert page.continuation == Option.Some("next-page")
+    }
+}
+
+test "list page accepts final page without continuation" {
+    let config = Config {
+        endpoint: "http://minio.local:9000"
+        bucket: "telemetry"
+        aws_region: "us-east-1"
+        access_key: "minio"
+        secret_key: "miniosecret"
+    }
+    let body = std.bytes.of_str("<ListBucketResult><Contents><Key>test/a</Key></Contents></ListBucketResult>")
+    let reply = http.StubReply.Ok { status: 200, headers: http.ClientHeaders.new(), body }
+    let cfg = http.ClientStubConfig.empty().with_default_reply(move reply)
+    provide { http.Client.Stub(move cfg), std.sys.Clock.Fixed } {
+        let page = list_page(config, "test/", Option.None, 1)?
+        assert page.keys == ["test/a"].to_vec()
+        assert page.continuation.is_none()
+    }
+}
