@@ -11,6 +11,7 @@ pub fn main() -> u8 needs { std.sys.Host } fails {
     marrow.engine.InvalidBatch,
     marrow.engine.Corrupt,
     marrow.engine.TooManyMatches,
+    marrow.engine.NonFiniteAggregate,
     std.Overflow,
     http.RouteConflict,
     std.sys.IoError
@@ -62,11 +63,10 @@ pub fn main() -> u8 needs { std.sys.Host } fails {
         if port_raw == 0u64 || port_raw > 65535u64 { fail marrow.engine.InvalidBatch {} }
         let storage = args[4].clone()
         if !storage.starts_with("s3://") { fail marrow.engine.InvalidBatch {} }
-        let location = storage[5..]
-        let parts = location.split_once("/")?
-        if parts.before.is_empty() || parts.after.is_empty() { fail marrow.engine.InvalidBatch {} }
-        let config = make_config(args[6], parts.before)?
-        serve_http(config, parts.after, port_raw.to_u16(), listen_prefix == "0.0.0.0:")?
+        let bucket = storage[5..].clone()
+        if bucket.is_empty() || bucket.contains("/") { fail marrow.engine.InvalidBatch {} }
+        let config = make_config(args[6], bucket)?
+        serve_http(config, "metrics", port_raw.to_u16(), listen_prefix == "0.0.0.0:")?
         return 0u8
     }
     if command == "query" && args.len() == 5u64 {
@@ -79,12 +79,28 @@ pub fn main() -> u8 needs { std.sys.Host } fails {
         let client = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
         provide { http.DnsLookup, tls.Disabled, http.ClientFetch(client) } {
             let catalog = marrow.engine.recover(config, prefix)?
-            let result = marrow.engine.query_raw(config, catalog, query)?
-            std.sys.Stdio.write_out("${std.json.encode(result)}\n")?
+            let signal = query.signal ?? "metrics"
+            if signal == "logs" {
+                let result = marrow.engine.query_logs(config, catalog, query)?
+                std.sys.Stdio.write_out("${std.json.encode(result)}\n")?
+            } else if signal == "traces" {
+                let result = marrow.engine.query_traces(config, catalog, query)?
+                std.sys.Stdio.write_out("${std.json.encode(result)}\n")?
+            } else if signal == "metrics" {
+                if query.op == "raw" {
+                    let result = marrow.engine.query_raw(config, catalog, query)?
+                    std.sys.Stdio.write_out("${std.json.encode(result)}\n")?
+                } else {
+                    let result = marrow.engine.query_aggregate(config, catalog, query)?
+                    std.sys.Stdio.write_out("${std.json.encode(result)}\n")?
+                }
+            } else {
+                fail marrow.engine.InvalidBatch {}
+            }
         }
         return 0u8
     }
-    std.sys.Stdio.write_out("usage: marrow probe <endpoint> <bucket> <prefix>\n       marrow ready <endpoint> <bucket> <prefix>\n       marrow write <endpoint> <bucket> <prefix> <batch.json>\n       marrow query <endpoint> <bucket> <prefix> <query.json>\n       marrow serve --listen <127.0.0.1|0.0.0.0>:<port> --storage s3://<bucket>/<prefix> --endpoint <url>\n")?
+    std.sys.Stdio.write_out("usage: marrow probe <endpoint> <bucket> <prefix>\n       marrow ready <endpoint> <bucket> <prefix>\n       marrow write <endpoint> <bucket> <prefix> <batch.json>\n       marrow query <endpoint> <bucket> <prefix> <query.json>\n       marrow serve --listen <127.0.0.1|0.0.0.0>:<port> --storage s3://<bucket> --endpoint <url>\n")?
     2u8
 }
 
