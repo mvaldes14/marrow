@@ -4,7 +4,7 @@ The bucket contains everything required to discover, validate and read committed
 
 ## Current prototype scope
 
-The current evaluation slice includes CLI commands and a loopback HTTP service. CLI `write`, `ready`, and `query` invocations recover commit pages before proceeding. The service starts unready, retries bucket recovery on a one-second tick, and exposes `/ready` as 503 until recovery succeeds. Transient write/query storage failures clear readiness and retry recovery; a detected missing or corrupt committed object permanently clears readiness for that process. A successful write installs its commit in the in-memory catalog before replying. Catalog remains a flat commit vector, not a metric/time index. A fresh process discovers committed data from the bucket without local state. S3 listing parsing validates response envelope, key/content pairs, and truncation/token consistency; malformed pages fail closed. Raw range filtering and stable ordering are implemented. Aggregates, indexed catalog, full failure matrix, and 10M acceptance run remain out of scope. `scripts/minio-roundtrip.sh` checks CLI persistence; `scripts/http-minio-smoke.sh` checks HTTP readiness, write/replay/conflict, and raw query against MinIO.
+The current evaluation slice includes CLI commands and a loopback HTTP service. CLI `write`, `ready`, and `query` invocations recover commit pages before proceeding. The service recovers metrics/logs/traces catalogs at startup, retries transient recovery on a one-second tick, and exposes `/ready` as 503 until recovery succeeds. Transient write/query storage failures clear readiness and retry recovery; detected committed-data corruption keeps that process unready. Successful writes install commits in the in-memory catalog before replying. Catalogs remain flat commit vectors, not metric/time indexes. A fresh process discovers all committed data from the bucket without local state. S3 listing parsing validates response envelope, key/content pairs, and truncation/token consistency; malformed pages fail closed. Metric raw/aggregate queries and bounded log/span raw queries are implemented. The 10M metrics acceptance script and OTLP logs/traces restart/readback have passed. Indexed catalogs and the full crash/failure matrix remain deferred.
 
 ## First integration test
 
@@ -14,9 +14,9 @@ Pin a Blood compiler revision and record it in the repository. Before building H
 
 | Module | Responsibility |
 | --- | --- |
-| api | Decode bounded JSON batches/queries and OTLP/HTTP protobuf metrics; translate errors into the spec |
-| engine | Serialize operations, manage readiness and reconcile retries |
-| codec | Encode and validate deterministic v1 blocks |
+| api | Decode bounded JSON batches/queries and OTLP/HTTP protobuf metrics, logs, and traces; translate errors into the spec |
+| engine | Serialize operations, manage per-signal catalogs/readiness, and reconcile retries |
+| codec | Encode and validate MRW1 metrics, MRL1 logs, and MRT1 span blocks |
 | store | create_if_absent, get and list_page over a prefix |
 | catalog | Map batch IDs to commits and metric names to time ranges |
 | query | Prune blocks, filter rows and reduce results |
@@ -25,18 +25,18 @@ Keep one active storage operation at a time. The manual `http.App` buffers a bou
 
 ## Two objects per batch
 
-All keys are relative to the configured prefix. For JSON writes, compute D as lowercase hex SHA-256 of the original request body. OTLP/HTTP protobuf requests are decoded into one internal batch per supported metric; batch IDs derive from the OTLP request digest and metric position, while each internal batch is hashed for its immutable block identity. Use a deterministic encoder.
+All keys are relative to the configured prefix. For JSON writes, compute D as lowercase hex SHA-256 of the original request body. OTLP/HTTP protobuf requests are decoded into signal-typed batches; IDs derive from request digest and signal position, while each encoded block gets its own checksum and immutable key. Use deterministic encoding.
 
-- blocks/v1/{batch_id}/{D}.bin holds immutable column data.
-- commits/v1/{batch_id}.json publishes one batch. Store version, batch ID, request digest, metric, minimum and maximum timestamp inclusive, row count, byte length and SHA-256 of the block. Derive the block key from the ID and D.
+- blocks/v1/{batch_id}/{D}.bin holds immutable signal-typed data.
+- commits/v1/{batch_id}.json publishes one batch. Store version, batch ID, request digest, signal/metric, minimum and maximum timestamp inclusive, row count, byte length and SHA-256 of the block. Derive the block key from the ID and D.
 
 A commit object is the sole publication point. A block without a commit is invisible. Different payloads for a single ID have different block keys, so a losing retry cannot replace published bytes.
 
 ### Signal prefix and tested example
 
-Treat the configured S3 prefix as a signal namespace, not an ingest-protocol namespace. For metrics, use bucket `telemetry` and prefix `metrics`; S3 keys then begin `metrics/`, not `telemetry/metrics/` (the bucket name is outside the object key) and not `otlp/` (OTLP is the transport).
+Use the configured bucket only. Marrow selects top-level signal roots: `metrics/`, `logs/`, and `traces/`. The bucket name is outside the object key; `otlp` is the transport, not storage namespace.
 
-The Compose integration test runs Marrow with `--storage s3://telemetry/metrics`, sends 10 generated gauge points through OTLP/HTTP using `telemetrygen`, then queries metric `gen` with `tests/fixtures/query-otlp-generated.json`. The test confirms all 10 points are readable after persistence. Object IDs and SHA-256 digests vary by request, so concrete keys have this shape. `<request-digest-prefix>` is first 40 hex chars of OTLP request SHA-256:
+The Compose telemetry test starts Marrow with `--storage s3://telemetry`. OpenTelemetry `telemetrygen` sends metric, log, and trace data through OTLP/HTTP. CLI raw queries read each signal from its own root; logs/traces queries also pass after restarting Marrow. Metrics use 10 generated gauge points in the basic smoke. Object IDs and SHA-256 digests vary by request, so metric keys have this shape. `<request-digest-prefix>` is first 40 hex chars of OTLP request SHA-256:
 
 ```text
 bucket: telemetry
@@ -44,11 +44,13 @@ metrics/blocks/v1/otlp-<request-digest-prefix>-<metric-index>/<internal-request-
 metrics/commits/v1/otlp-<request-digest-prefix>-<metric-index>.json
 ```
 
-The binary block stores normalized samples; the commit JSON stores metadata and points to the block. The incoming protobuf request is not itself stored as an S3 object.
+MRW1 stores normalized metric samples; MRL1 and MRT1 store versioned JSON-encoded typed records/spans. Log/span models retain each complete record/span protobuf payload and resource/scope protobuf payload as hex, alongside parsed query fields. Commit JSON stores metadata and points to the signal-typed block. Incoming request envelopes are not stored as S3 objects.
 
-### Block format
+### Signal block formats
 
-Use little-endian fixed-width fields. Write four ASCII bytes MRW1, u32 row count N and u32 series count S. Follow with S label dictionaries in first-seen order. Each dictionary has a u32 pair count and key/value UTF-8 strings sorted by key bytes. Prefix each string with its u32 byte length. Then write three contiguous arrays in input order, N u32 zero-based dictionary IDs, N i64 timestamps and N IEEE 754 float64 values. Metric name lives in the commit.
+MRW1 metric blocks use little-endian fixed-width fields: magic, u32 row count N, u32 series count S, S label dictionaries in first-seen order (pairs sorted by key bytes), then N u32 dictionary IDs, N i64 timestamps, and N IEEE 754 float64 values. Metric name lives in the commit.
+
+MRL1 log and MRT1 span blocks use their magic plus JSON-encoded typed records. Typed records retain parsed time/identity/attributes and hex-encoded complete OTLP record/span payloads and resource/scope payloads. This keeps unknown nested OTLP fields available for raw readback while enabling time and attribute filtering.
 
 Verify length and checksum before decoding. Reject unsupported versions, invalid lengths, out-of-range IDs, nonfinite values, mismatched counts or bounds, and trailing bytes. Check arithmetic before allocation. Test round trips and truncated inputs.
 
@@ -76,9 +78,10 @@ Look up the metric in RAM. Skip blocks with max_ms < start_ms or min_ms >= end_m
 
 The selective benchmark should fetch one block and zero commit objects after startup. A disjoint range should fetch nothing. Count remote calls and bytes to expose read amplification. Recovery costs one metadata GET per batch plus listing pages. Measure this before adding catalog snapshots.
 
-## Build order
+## Current verification
 
-1. Prove MinIO operations and encode a three-row fixture (completed).
-2. Publish a batch, recover catalog in a fresh process, and query it (small MinIO fixture completed); stub tests cover ordering, orphan retry, and corrupt blocks. Full failure matrix remains.
-3. Add indexed catalog/readiness reconciliation and aggregate operations; the initial HTTP routes and readiness gate are implemented, but admission remains buffered and recovery still scans all commit pages.
-4. Run the full fixture and publish measured results alongside pinned build details.
+1. MinIO/Silo persistence, replay/conflict, readiness, and raw metric query smoke pass.
+2. Unit suite, lint, and build pass. Metric aggregates `min`, `max`, `sum`, `avg`, and `count` are covered.
+3. `scripts/acceptance-10m.sh` verifies 10M metric samples, aggregate expectations, SIGKILL/restart from an empty working directory, and full raw comparison in bounded windows.
+4. OpenTelemetry `telemetrygen` log/span requests pass OTLP/HTTP ingest, CLI raw query, process restart, and identical readback.
+5. Deferred: indexed catalogs, full crash/failure injection matrix, OTLP/gRPC, metric sums/histograms, general S3/TLS interoperability, and production hardening.

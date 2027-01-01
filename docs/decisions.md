@@ -18,9 +18,9 @@ A small commit record lets startup discover data without downloading every block
 
 Unpublished blocks can remain after crashes. Leave them alone during the experiment. Use a dedicated disposable prefix. Automated deletion, compaction and retention need a separate safe reclamation design.
 
-## 04 · Metrics first
+## 04 · Three OTLP signals, bounded scope
 
-Store numeric gauges in a simple versioned columnar format. One metric per batch enables exact metric pruning. Labels remain queryable without a global series registry. No counter resets, rates, histograms, logs, traces or OTLP mapping in v0.1. Add OTLP gauges after the restart test passes.
+Support OTLP/HTTP protobuf for numeric gauge points, log records, and spans. Keep signal-specific versioned blocks (`MRW1`, `MRL1`, `MRT1`) and share commit/recovery mechanics. Preserve complete log-record/span and resource/scope protobuf payloads for raw readback. Metrics support raw and scalar aggregates; logs/traces support bounded time/attribute-filtered raw reads. Defer OTLP/gRPC, metric sums/histograms, cross-signal correlation, advanced search, and broad S3/TLS claims.
 
 ## 05 · Measure full-block reads first
 
@@ -34,4 +34,4 @@ Keep SQL, PromQL, dashboards, distributed execution, replication, multi-tenancy,
 
 ## 07 · Recover metadata per CLI invocation
 
-Each CLI command lists every commit page and validates metadata before proceeding. Query uses the recovered flat catalog in memory for candidate selection; `ready` reports only after full recovery succeeds. This proves fresh-process discovery without local durable state. It is not a scale strategy: a long-running service should recover once, maintain an indexed catalog, and gate readiness on recovery before the 10M acceptance run.
+Each CLI command lists every commit page and validates metadata before proceeding. Query uses the recovered flat catalog in memory for candidate selection; `ready` reports only after full recovery succeeds. The long-lived service recovers once at startup, maintains in-memory per-signal catalogs, and gates readiness on recovery. This proves fresh-process discovery without local durable state. Flat catalogs are not a scale strategy; indexed metadata remains deferred.

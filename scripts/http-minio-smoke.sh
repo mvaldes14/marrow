@@ -7,7 +7,6 @@ set -euo pipefail
 
 endpoint=${MARROW_ENDPOINT:-http://127.0.0.1:9000}
 port=${MARROW_HTTP_PORT:-17400}
-prefix=${MARROW_PREFIX:-marrow-http-$(date +%s)-${RANDOM}}
 repo_root=$(cd "$(dirname "$0")/.." && pwd)
 binary=${MARROW_BIN:-$repo_root/.build/marrow}
 blood_bin=${BLOOD_BIN:-blood}
@@ -27,7 +26,7 @@ if [[ ! -x "$binary" ]]; then
   "$blood_bin" build marrow.main -o "$binary"
 fi
 
-"$binary" serve --listen "127.0.0.1:$port" --storage "s3://$MARROW_BUCKET/$prefix" --endpoint "$endpoint" >"$work/server.log" 2>&1 &
+"$binary" serve --listen "127.0.0.1:$port" --storage "s3://$MARROW_BUCKET" --endpoint "$endpoint" >"$work/server.log" 2>&1 &
 server_pid=$!
 ready=false
 for _ in $(seq 1 60); do
@@ -56,8 +55,14 @@ status=$(curl -sS -o "$work/conflict.json" -w '%{http_code}' -H 'Content-Type: a
 status=$(curl -sS -o "$work/query.json" -w '%{http_code}' -H 'Content-Type: application/json' --data-binary "@$query" "http://127.0.0.1:$port/v1/query")
 [[ "$status" == 200 ]]
 python3 -c 'import json,sys; rows=json.load(open(sys.argv[1]))["samples"]; assert [x["ts_ms"] for x in rows] == [1000,2000,3000], rows' "$work/query.json"
+status=$(curl -sS -o "$work/sum.json" -w '%{http_code}' -H 'Content-Type: application/json' --data-binary "@$repo_root/tests/fixtures/query-sum.json" "http://127.0.0.1:$port/v1/query")
+[[ "$status" == 200 ]]
+python3 -c 'import json,sys; r=json.load(open(sys.argv[1])); assert r == {"count":3,"value":7.5}, r' "$work/sum.json"
+status=$(curl -sS -o "$work/avg.json" -w '%{http_code}' -H 'Content-Type: application/json' --data-binary "@$repo_root/tests/fixtures/query-avg.json" "http://127.0.0.1:$port/v1/query")
+[[ "$status" == 200 ]]
+python3 -c 'import json,sys; r=json.load(open(sys.argv[1])); assert r == {"count":2,"value":2.5}, r' "$work/avg.json"
 status=$(curl -sS -o "$work/unsupported.json" -w '%{http_code}' -H 'Content-Type: text/plain' --data-binary '{}' "http://127.0.0.1:$port/v1/write")
 [[ "$status" == 415 ]]
 status=$(curl -sS -o "$work/malformed.json" -w '%{http_code}' -H 'Content-Type: application/json' --data-binary '{' "http://127.0.0.1:$port/v1/query")
 [[ "$status" == 400 ]]
-printf 'HTTP MinIO write/replay/conflict/readiness/query passed: %s\n' "$prefix"
+printf 'HTTP MinIO write/replay/conflict/readiness/query passed: bucket=%s signal-prefix=metrics\n' "$MARROW_BUCKET"

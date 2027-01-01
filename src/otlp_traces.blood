@@ -1,0 +1,166 @@
+namespace marrow.otlp_traces
+
+struct Context {
+    scope_name: str
+    scope_version: str
+    resource_schema_url: str
+    scope_schema_url: str
+    resource_proto_hex: str
+    scope_proto_hex: str
+}
+
+fn options() -> proto.Options {
+    proto.Options {
+        max_message_bytes: 8_388_608u64
+        max_depth: 100u64
+        max_fields: 1_048_576u64
+        max_unknown_bytes: 8_388_608u64
+        discard_unknown: true
+    }
+}
+
+fn scope_info(payload: Vec<u8>) -> (str, str, Map<str, str>) fails { proto.Error } {
+    let name = ""
+    let version = ""
+    let attributes = Map.new<str, str>()
+    let data = payload.view_of()
+    let r = proto.Reader.new(data, options())?
+    while r.next(data)? is .Some(field) {
+        match field.number() {
+            1u32 if field.wire() is .LengthDelimited => name = r.string(data, field)?,
+            2u32 if field.wire() is .LengthDelimited => version = r.string(data, field)?,
+            3u32 if field.wire() is .LengthDelimited => {
+                let child = r.child(data, field)?
+                let pair = marrow.otlp.key_value(mut child, data)?
+                if pair is .Some((key, value)) { attributes.insert(key, value) }
+            },
+            _ => (),
+        }
+    }
+    (name, version, attributes)
+}
+
+fn span_record(
+    payload: Vec<u8>,
+    resource_attributes: Map<str, str>,
+    scope_attributes: Map<str, str>,
+    context: Context,
+) -> Option<marrow.model.SpanRecord> fails { proto.Error } {
+    let trace_id_hex = ""
+    let span_id_hex = ""
+    let parent_span_id_hex = ""
+    let trace_state = ""
+    let name = ""
+    let kind = 0u32
+    let start_ns = 0u64
+    let end_ns = 0u64
+    let attributes = Map.new<str, str>()
+    let data = payload.view_of()
+    let r = proto.Reader.new(data, options())?
+    while r.next(data)? is .Some(field) {
+        match field.number() {
+            1u32 if field.wire() is .LengthDelimited => trace_id_hex = std.enc.hex_str(r.bytes(data, field)?.view_of()),
+            2u32 if field.wire() is .LengthDelimited => span_id_hex = std.enc.hex_str(r.bytes(data, field)?.view_of()),
+            3u32 if field.wire() is .LengthDelimited => trace_state = r.string(data, field)?,
+            4u32 if field.wire() is .LengthDelimited => parent_span_id_hex = std.enc.hex_str(r.bytes(data, field)?.view_of()),
+            5u32 if field.wire() is .LengthDelimited => name = r.string(data, field)?,
+            6u32 if field.wire() is .Varint => kind = r.int64(data, field)?.to_u32(),
+            7u32 if field.wire() is .Fixed64 => start_ns = r.fixed64(data, field)?,
+            8u32 if field.wire() is .Fixed64 => end_ns = r.fixed64(data, field)?,
+            9u32 if field.wire() is .LengthDelimited => {
+                let child = r.child(data, field)?
+                let pair = marrow.otlp.key_value(mut child, data)?
+                if pair is .Some((key, value)) { attributes.insert(key, value) }
+            },
+            _ => (),
+        }
+    }
+    if start_ns > 9_223_372_036_854_775_807u64 || end_ns > 9_223_372_036_854_775_807u64 || end_ns < start_ns { return Option.None }
+    Option.Some(marrow.model.SpanRecord {
+        start_ms: (start_ns / 1_000_000u64).to_i64()
+        end_ms: (end_ns / 1_000_000u64).to_i64()
+        trace_id_hex
+        span_id_hex
+        parent_span_id_hex
+        trace_state
+        name
+        kind
+        resource_attributes: resource_attributes.clone()
+        scope_attributes: scope_attributes.clone()
+        attributes
+        scope_name: context.scope_name.clone()
+        scope_version: context.scope_version.clone()
+        resource_schema_url: context.resource_schema_url.clone()
+        scope_schema_url: context.scope_schema_url.clone()
+        resource_proto_hex: context.resource_proto_hex.clone()
+        scope_proto_hex: context.scope_proto_hex.clone()
+        span_proto_hex: std.enc.hex_str(data)
+    })
+}
+
+fn scope_spans(
+    payload: Vec<u8>,
+    resource_attributes: Map<str, str>,
+    resource_schema_url: str,
+    resource_proto_hex: str,
+    mut out: Vec<marrow.model.SpanRecord>,
+) fails { proto.Error } {
+    let scope_payload = Vec.new<u8>()
+    let scope_schema_url = ""
+    let span_payloads = Vec.new<Vec<u8>>()
+    let data = payload.view_of()
+    let r = proto.Reader.new(data, options())?
+    while r.next(data)? is .Some(field) {
+        match field.number() {
+            1u32 if field.wire() is .LengthDelimited => scope_payload = r.bytes(data, field)?,
+            2u32 if field.wire() is .LengthDelimited => span_payloads.push(r.bytes(data, field)?),
+            3u32 if field.wire() is .LengthDelimited => scope_schema_url = r.string(data, field)?,
+            _ => (),
+        }
+    }
+    let scope_proto_hex = std.enc.hex_str(scope_payload.view_of())
+    let (scope_name, scope_version, scope_attributes) = scope_info(scope_payload)?
+    let context = Context {
+        scope_name,
+        scope_version,
+        resource_schema_url: resource_schema_url.clone(),
+        scope_schema_url: scope_schema_url.clone(),
+        resource_proto_hex: resource_proto_hex.clone(),
+        scope_proto_hex,
+    }
+    for span_payload in span_payloads {
+        let span = span_record(span_payload, resource_attributes, scope_attributes, context)?
+        if span is .Some(found) { out.push(found) }
+    }
+}
+
+fn resource_spans(payload: Vec<u8>, mut out: Vec<marrow.model.SpanRecord>) fails { proto.Error } {
+    let resource_payload = Vec.new<u8>()
+    let scope_payloads = Vec.new<Vec<u8>>()
+    let schema_url = ""
+    let data = payload.view_of()
+    let r = proto.Reader.new(data, options())?
+    while r.next(data)? is .Some(field) {
+        match field.number() {
+            1u32 if field.wire() is .LengthDelimited => resource_payload = r.bytes(data, field)?,
+            2u32 if field.wire() is .LengthDelimited => scope_payloads.push(r.bytes(data, field)?),
+            3u32 if field.wire() is .LengthDelimited => schema_url = r.string(data, field)?,
+            _ => (),
+        }
+    }
+    let resource_proto_hex = std.enc.hex_str(resource_payload.view_of())
+    let resource_reader = proto.Reader.new(resource_payload.view_of(), options())?
+    let resource_attributes = marrow.otlp.labels_from_attrs(mut resource_reader, resource_payload.view_of(), 1u32)?
+    for scope_payload in scope_payloads { scope_spans(scope_payload, resource_attributes, schema_url, resource_proto_hex, mut out)? }
+}
+
+pub fn decode_request(data: [u8]) -> Vec<marrow.model.SpanRecord> fails { proto.Error } {
+    let out = Vec.new<marrow.model.SpanRecord>()
+    let r = proto.Reader.new(data, options())?
+    while r.next(data)? is .Some(field) {
+        if field.number() == 1u32 && field.wire() is .LengthDelimited {
+            resource_spans(r.bytes(data, field)?, mut out)?
+        }
+    }
+    out
+}

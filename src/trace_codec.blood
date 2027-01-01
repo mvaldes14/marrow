@@ -1,0 +1,23 @@
+namespace marrow.trace_codec
+
+pub fn encode(records: Vec<marrow.model.SpanRecord>) -> std.bytes.Bytes fails { std.Malformed } {
+    if records.is_empty() || records.len() > 50000u64 { fail std.Malformed { at: 0 } }
+    for record in records {
+        if record.start_ms < 0 || record.end_ms < record.start_ms || record.attributes.len() > 1024u64 { fail std.Malformed { at: 0 } }
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("MRT1")
+    out.push_str(std.json.encode(records))
+    out
+}
+
+pub fn decode(bytes: [u8]) -> Vec<marrow.model.SpanRecord> fails { std.Malformed, std.json.Bad } {
+    if bytes.len() < 5u64 || bytes[0] != 77u8 || bytes[1] != 82u8 || bytes[2] != 84u8 || bytes[3] != 49u8 { fail std.Malformed { at: 0 } }
+    let text = std.text.from_utf8_slice(bytes[4..])?
+    let records = std.json.decode<Vec<marrow.model.SpanRecord>>(text)?
+    if records.is_empty() || records.len() > 50000u64 { fail std.Malformed { at: 4 } }
+    for record in records {
+        if record.start_ms < 0 || record.end_ms < record.start_ms || record.attributes.len() > 1024u64 { fail std.Malformed { at: 4 } }
+    }
+    records
+}

@@ -12,10 +12,25 @@ pub struct Corrupt {}
 @derive(Copy)
 pub struct TooManyMatches {}
 
+@derive(Copy)
+pub struct NonFiniteAggregate {}
+
 struct Hit {
     batch_id: str
     position: u32
     sample: marrow.model.Sample
+}
+
+struct LogHit {
+    batch_id: str
+    position: u32
+    record: marrow.model.LogRecord
+}
+
+struct TraceHit {
+    batch_id: str
+    position: u32
+    record: marrow.model.SpanRecord
 }
 
 pub struct WriteOutcome {
@@ -123,40 +138,55 @@ pub fn write_batch(
     raw: [u8],
     batch: marrow.model.Batch,
 ) -> WriteOutcome needs { http.Client, std.sys.Clock } fails { http.ClientError, http.InvalidHeader, std.NotFound, std.Malformed, std.json.Bad, marrow.s3.StatusError, Conflict, InvalidBatch, Corrupt } {
-    if prefix.is_empty() || prefix.byte(0u64) == 47u8 || prefix.byte(prefix.len() - 1u64) == 47u8 || !valid_batch(batch, raw) { fail InvalidBatch {} }
-    let digest = std.enc.hex_str(std.crypto.sha256(raw))
+    if !valid_batch(batch, raw) { fail InvalidBatch {} }
+    let count = batch.samples.len().to_u32()
+    let (min_ms, max_ms) = batch_bounds(batch.samples)
     let encoded = marrow.codec.encode(batch)?
     if encoded.len() > 16_777_216u64 { fail InvalidBatch {} }
+    write_encoded(config, prefix, raw, batch.batch_id, batch.metric, min_ms, max_ms, count, encoded)?
+}
+
+pub fn write_encoded(
+    config: marrow.s3.Config,
+    prefix: str,
+    raw: [u8],
+    batch_id: str,
+    metric: str,
+    min_ms: i64,
+    max_ms: i64,
+    count: u32,
+    encoded: std.bytes.Bytes,
+) -> WriteOutcome needs { http.Client, std.sys.Clock } fails { http.ClientError, http.InvalidHeader, std.NotFound, std.Malformed, std.json.Bad, marrow.s3.StatusError, Conflict, InvalidBatch, Corrupt } {
+    if prefix.is_empty() || prefix.byte(0u64) == 47u8 || prefix.byte(prefix.len() - 1u64) == 47u8 || !valid_id(batch_id) || metric.is_empty() || count == 0u32 || count > 50000u32 || min_ms < 0 || min_ms > max_ms || encoded.is_empty() || encoded.len() > 16_777_216u64 { fail InvalidBatch {} }
+    let digest = std.enc.hex_str(std.crypto.sha256(raw))
     let block_hash = std.enc.hex_str(std.crypto.sha256(encoded.view_of()))
-    let (min_ms, max_ms) = batch_bounds(batch.samples)
-    let count = batch.samples.len().to_u32()
-    let commit_key = commit_key(prefix, batch.batch_id)
+    let commit_key = commit_key(prefix, batch_id)
     let existing: Option<Vec<u8>> = try { Option.Some(marrow.s3.get(config, commit_key)?) } catch { std.NotFound { .. } => Option.None, _ => ? }
     if existing is .Some(bytes) {
         let winner = decode_commit(bytes)?
         if !valid_commit(winner, prefix) { fail Corrupt {} }
-        if winner.batch_id == batch.batch_id && winner.request_digest == digest {
-            if winner.metric != batch.metric || winner.count != count || winner.min_ms != min_ms || winner.max_ms != max_ms || winner.byte_length != encoded.len() || winner.block_sha256 != block_hash { fail Corrupt {} }
+        if winner.batch_id == batch_id && winner.request_digest == digest {
+            if winner.metric != metric || winner.count != count || winner.min_ms != min_ms || winner.max_ms != max_ms || winner.byte_length != encoded.len() || winner.block_sha256 != block_hash { fail Corrupt {} }
             let stored = marrow.s3.get(config, winner.block_key)?
             if stored.len() != winner.byte_length || std.enc.hex_str(std.crypto.sha256(stored.view_of())) != winner.block_sha256 { fail Corrupt {} }
             return WriteOutcome {
-                result: marrow.model.WriteResult { batch_id: batch.batch_id.clone(), count: winner.count }
+                result: marrow.model.WriteResult { batch_id: batch_id.clone(), count: winner.count }
                 commit: winner
                 created: false
             }
         }
         fail Conflict {}
     }
-    let block_key = block_key(prefix, batch.batch_id, digest)
+    let block_key = block_key(prefix, batch_id, digest)
     if !marrow.s3.create_if_absent(config, block_key, encoded.clone().into_vec())? {
         let stored = marrow.s3.get(config, block_key)?
         if stored.len() != encoded.len() || std.enc.hex_str(std.crypto.sha256(stored.view_of())) != block_hash { fail Corrupt {} }
     }
     let commit = marrow.model.Commit {
         version: 1u32
-        batch_id: batch.batch_id.clone()
+        batch_id: batch_id.clone()
         request_digest: digest.clone()
-        metric: batch.metric.clone()
+        metric: metric.clone()
         min_ms
         max_ms
         count
@@ -169,18 +199,18 @@ pub fn write_batch(
         let stored = marrow.s3.get(config, commit_key)?
         let winner = decode_commit(stored)?
         if !valid_commit(winner, prefix) { fail Corrupt {} }
-        if winner.batch_id != batch.batch_id || winner.request_digest != digest { fail Conflict {} }
-        if winner.metric != batch.metric || winner.count != count || winner.min_ms != min_ms || winner.max_ms != max_ms || winner.byte_length != encoded.len() || winner.block_sha256 != block_hash { fail Corrupt {} }
+        if winner.batch_id != batch_id || winner.request_digest != digest { fail Conflict {} }
+        if winner.metric != metric || winner.count != count || winner.min_ms != min_ms || winner.max_ms != max_ms || winner.byte_length != encoded.len() || winner.block_sha256 != block_hash { fail Corrupt {} }
         let stored_block = marrow.s3.get(config, winner.block_key)?
         if stored_block.len() != winner.byte_length || std.enc.hex_str(std.crypto.sha256(stored_block.view_of())) != winner.block_sha256 { fail Corrupt {} }
         return WriteOutcome {
-            result: marrow.model.WriteResult { batch_id: batch.batch_id.clone(), count: winner.count }
+            result: marrow.model.WriteResult { batch_id: batch_id.clone(), count: winner.count }
             commit: winner
             created: false
         }
     }
     WriteOutcome {
-        result: marrow.model.WriteResult { batch_id: batch.batch_id.clone(), count }
+        result: marrow.model.WriteResult { batch_id: batch_id.clone(), count }
         commit
         created: true
     }
@@ -199,17 +229,98 @@ fn hit_before(a: Hit, b: Hit) -> bool {
     a.position < b.position
 }
 
+fn log_hit_before(a: LogHit, b: LogHit) -> bool {
+    if a.record.time_ms != b.record.time_ms { return a.record.time_ms < b.record.time_ms }
+    if a.batch_id != b.batch_id { return a.batch_id < b.batch_id }
+    a.position < b.position
+}
+
+fn trace_hit_before(a: TraceHit, b: TraceHit) -> bool {
+    if a.record.start_ms != b.record.start_ms { return a.record.start_ms < b.record.start_ms }
+    if a.batch_id != b.batch_id { return a.batch_id < b.batch_id }
+    a.position < b.position
+}
+
+fn matches_signal_attributes(
+    query: Map<str, str>,
+    resource: Map<str, str>,
+    scope: Map<str, str>,
+    record: Map<str, str>,
+) -> bool {
+    for (key, value) in query.entries() {
+        let found = if record.lookup(key.clone()) is .Some(v) { Option.Some(v.clone()) }
+            else if scope.lookup(key.clone()) is .Some(v) { Option.Some(v.clone()) }
+            else { resource.lookup(key.clone()) }
+        if found != Option.Some(value.clone()) { return false }
+    }
+    true
+}
+
+pub fn query_aggregate(
+    config: marrow.s3.Config,
+    catalog: marrow.catalog.Catalog,
+    query: marrow.model.Query,
+) -> marrow.model.AggregateResult needs { http.Client, std.sys.Clock } fails { http.ClientError, http.InvalidHeader, std.NotFound, std.Malformed, marrow.s3.StatusError, InvalidBatch, Corrupt, NonFiniteAggregate } {
+    let prefix = marrow.catalog.prefix(catalog)
+    let metric = query.metric ?? ""
+    if !valid_prefix(prefix) || metric.is_empty() || query.start_ms < 0 || query.start_ms >= query.end_ms || !valid_labels(query.labels) { fail InvalidBatch {} }
+    if query.op != "count" && query.op != "sum" && query.op != "min" && query.op != "max" && query.op != "avg" { fail InvalidBatch {} }
+    let count = 0u64
+    let sum = 0.0f64
+    let minimum: Option<f64> = Option.None
+    let maximum: Option<f64> = Option.None
+    for commit in catalog.commits {
+        if !valid_commit(commit, prefix) { fail Corrupt {} }
+        if commit.metric == metric && commit.max_ms >= query.start_ms && commit.min_ms < query.end_ms {
+            let block = marrow.s3.get(config, commit.block_key)?
+            if block.len() != commit.byte_length || std.enc.hex_str(std.crypto.sha256(block.view_of())) != commit.block_sha256 { fail Corrupt {} }
+            let samples = marrow.codec.decode(block.view_of())?
+            if samples.len() != commit.count.to_u64() || samples.is_empty() { fail Corrupt {} }
+            let min_ms = samples[0].ts_ms
+            let max_ms = samples[0].ts_ms
+            for sample in samples {
+                if sample.ts_ms < min_ms { min_ms = sample.ts_ms }
+                if sample.ts_ms > max_ms { max_ms = sample.ts_ms }
+            }
+            if min_ms != commit.min_ms || max_ms != commit.max_ms { fail Corrupt {} }
+            for sample in samples {
+                if sample.ts_ms >= query.start_ms && sample.ts_ms < query.end_ms && matches_labels(query.labels, sample.labels) {
+                    count += 1u64
+                    sum += sample.value
+                    minimum = match minimum { .Some(value) => Option.Some(if sample.value < value { sample.value } else { value }), .None => Option.Some(sample.value) }
+                    maximum = match maximum { .Some(value) => Option.Some(if sample.value > value { sample.value } else { value }), .None => Option.Some(sample.value) }
+                }
+            }
+        }
+    }
+    let value: Option<f64> = if count == 0u64 {
+        if query.op == "count" { Option.Some(0.0f64) } else { Option.None }
+    } else {
+        match query.op {
+            "count" => Option.Some(count.to_f64()),
+            "sum" => Option.Some(sum),
+            "min" => minimum,
+            "max" => maximum,
+            "avg" => Option.Some(sum / count.to_f64()),
+            _ => Option.None,
+        }
+    }
+    if value is .Some(result) && !std.f64.is_finite(result) { fail NonFiniteAggregate {} }
+    marrow.model.AggregateResult { count, value }
+}
+
 pub fn query_raw(
     config: marrow.s3.Config,
     catalog: marrow.catalog.Catalog,
     query: marrow.model.Query,
 ) -> marrow.model.QueryResult needs { http.Client, std.sys.Clock } fails { http.ClientError, http.InvalidHeader, std.NotFound, std.Malformed, marrow.s3.StatusError, InvalidBatch, Corrupt, TooManyMatches } {
     let prefix = marrow.catalog.prefix(catalog)
-    if !valid_prefix(prefix) || query.metric.is_empty() || query.start_ms < 0 || query.start_ms >= query.end_ms || query.op != "raw" || !valid_labels(query.labels) { fail InvalidBatch {} }
+    let metric = query.metric ?? ""
+    if !valid_prefix(prefix) || metric.is_empty() || query.start_ms < 0 || query.start_ms >= query.end_ms || query.op != "raw" || !valid_labels(query.labels) { fail InvalidBatch {} }
     let hits = Vec.new<Hit>()
     for commit in catalog.commits {
         if !valid_commit(commit, prefix) { fail Corrupt {} }
-        if commit.metric == query.metric && commit.max_ms >= query.start_ms && commit.min_ms < query.end_ms {
+        if commit.metric == metric && commit.max_ms >= query.start_ms && commit.min_ms < query.end_ms {
             let block = marrow.s3.get(config, commit.block_key)?
             if block.len() != commit.byte_length || std.enc.hex_str(std.crypto.sha256(block.view_of())) != commit.block_sha256 { fail Corrupt {} }
             let samples = marrow.codec.decode(block.view_of())?
@@ -238,6 +349,88 @@ pub fn query_raw(
     let output = Vec.new<marrow.model.Sample>()
     for hit in hits { output.push(hit.sample.clone()) }
     marrow.model.QueryResult { samples: output }
+}
+
+pub fn query_logs(
+    config: marrow.s3.Config,
+    catalog: marrow.catalog.Catalog,
+    query: marrow.model.Query,
+) -> marrow.model.LogQueryResult needs { http.Client, std.sys.Clock } fails { http.ClientError, http.InvalidHeader, std.NotFound, std.Malformed, std.json.Bad, marrow.s3.StatusError, InvalidBatch, Corrupt, TooManyMatches } {
+    let prefix = marrow.catalog.prefix(catalog)
+    if !valid_prefix(prefix) || query.start_ms < 0 || query.start_ms >= query.end_ms || query.op != "raw" || !valid_labels(query.labels) { fail InvalidBatch {} }
+    let hits = Vec.new<LogHit>()
+    for commit in catalog.commits {
+        if !valid_commit(commit, prefix) { fail Corrupt {} }
+        if commit.metric == "logs" && commit.max_ms >= query.start_ms && commit.min_ms < query.end_ms {
+            let block = marrow.s3.get(config, commit.block_key)?
+            if block.len() != commit.byte_length || std.enc.hex_str(std.crypto.sha256(block.view_of())) != commit.block_sha256 { fail Corrupt {} }
+            let records = marrow.log_codec.decode(block.view_of())?
+            if records.len() != commit.count.to_u64() || records.is_empty() { fail Corrupt {} }
+            let min_ms = records[0].time_ms
+            let max_ms = records[0].time_ms
+            for record in records {
+                if record.time_ms < min_ms { min_ms = record.time_ms }
+                if record.time_ms > max_ms { max_ms = record.time_ms }
+            }
+            if min_ms != commit.min_ms || max_ms != commit.max_ms { fail Corrupt {} }
+            for i in 0u64..records.len() {
+                let record = records[i].clone()
+                if record.time_ms >= query.start_ms && record.time_ms < query.end_ms && matches_signal_attributes(query.labels, record.resource_attributes, record.scope_attributes, record.attributes) {
+                    if hits.len() >= 10000u64 { fail TooManyMatches {} }
+                    let hit = LogHit { batch_id: commit.batch_id.clone(), position: i.to_u32(), record }
+                    let insert_at = hits.len()
+                    for j in 0u64..hits.len() {
+                        if log_hit_before(hit, hits[j]) { insert_at = j; break }
+                    }
+                    hits.insert(insert_at, move hit)?
+                }
+            }
+        }
+    }
+    let output = Vec.new<marrow.model.LogRecord>()
+    for hit in hits { output.push(hit.record.clone()) }
+    marrow.model.LogQueryResult { records: output }
+}
+
+pub fn query_traces(
+    config: marrow.s3.Config,
+    catalog: marrow.catalog.Catalog,
+    query: marrow.model.Query,
+) -> marrow.model.TraceQueryResult needs { http.Client, std.sys.Clock } fails { http.ClientError, http.InvalidHeader, std.NotFound, std.Malformed, std.json.Bad, marrow.s3.StatusError, InvalidBatch, Corrupt, TooManyMatches } {
+    let prefix = marrow.catalog.prefix(catalog)
+    if !valid_prefix(prefix) || query.start_ms < 0 || query.start_ms >= query.end_ms || query.op != "raw" || !valid_labels(query.labels) { fail InvalidBatch {} }
+    let hits = Vec.new<TraceHit>()
+    for commit in catalog.commits {
+        if !valid_commit(commit, prefix) { fail Corrupt {} }
+        if commit.metric == "traces" && commit.max_ms >= query.start_ms && commit.min_ms < query.end_ms {
+            let block = marrow.s3.get(config, commit.block_key)?
+            if block.len() != commit.byte_length || std.enc.hex_str(std.crypto.sha256(block.view_of())) != commit.block_sha256 { fail Corrupt {} }
+            let records = marrow.trace_codec.decode(block.view_of())?
+            if records.len() != commit.count.to_u64() || records.is_empty() { fail Corrupt {} }
+            let min_ms = records[0].start_ms
+            let max_ms = records[0].start_ms
+            for record in records {
+                if record.start_ms < min_ms { min_ms = record.start_ms }
+                if record.start_ms > max_ms { max_ms = record.start_ms }
+            }
+            if min_ms != commit.min_ms || max_ms != commit.max_ms { fail Corrupt {} }
+            for i in 0u64..records.len() {
+                let record = records[i].clone()
+                if record.start_ms >= query.start_ms && record.start_ms < query.end_ms && matches_signal_attributes(query.labels, record.resource_attributes, record.scope_attributes, record.attributes) {
+                    if hits.len() >= 10000u64 { fail TooManyMatches {} }
+                    let hit = TraceHit { batch_id: commit.batch_id.clone(), position: i.to_u32(), record }
+                    let insert_at = hits.len()
+                    for j in 0u64..hits.len() {
+                        if trace_hit_before(hit, hits[j]) { insert_at = j; break }
+                    }
+                    hits.insert(insert_at, move hit)?
+                }
+            }
+        }
+    }
+    let output = Vec.new<marrow.model.SpanRecord>()
+    for hit in hits { output.push(hit.record.clone()) }
+    marrow.model.TraceQueryResult { records: output }
 }
 
 priv fn test_route(method: http.Method, move matcher: http.StubMatch, status: u16, move body: Vec<u8>) -> http.StubRoute {
@@ -387,5 +580,54 @@ test "corrupt existing block prevents commit publication" {
         let requests = http.ClientStubCtrl.requests()
         assert requests.len() == 3u64
         for request in requests { assert request.method != .Put || !request.url.ends_with("/commits/v1/batch-1.json") }
+    }
+}
+
+test "aggregate queries compute count sum min max and avg" {
+    let labels = Map.new<str, str>()
+    labels.insert("node", "7")
+    let batch = marrow.model.Batch {
+        batch_id: "aggregate-1"
+        metric: "test.gauge"
+        samples: [
+            marrow.model.Sample { ts_ms: 1, labels: labels.clone(), value: 1.5 },
+            marrow.model.Sample { ts_ms: 2, labels: labels.clone(), value: 2.5 },
+            marrow.model.Sample { ts_ms: 3, labels, value: 3.5 },
+        ].to_vec()
+    }
+    let raw = std.bytes.of_str(std.json.encode(batch))
+    let request_digest = std.enc.hex_str(std.crypto.sha256(raw.view_of()))
+    let block = marrow.codec.encode(batch)?
+    let block_hash = std.enc.hex_str(std.crypto.sha256(block.view_of()))
+    let block_key = "review/blocks/v1/aggregate-1/$request_digest.bin"
+    let commit = marrow.model.Commit {
+        version: 1u32
+        batch_id: "aggregate-1"
+        request_digest
+        metric: "test.gauge"
+        min_ms: 1i64
+        max_ms: 3i64
+        count: 3u32
+        block_key: block_key.clone()
+        byte_length: block.len()
+        block_sha256: block_hash
+    }
+    let catalog = marrow.catalog.Catalog { prefix: "review", commits: [commit].to_vec() }
+    let labels = Map.new<str, str>()
+    labels.insert("node", "7")
+    let cfg = http.ClientStubConfig.empty()
+        .with_route(test_route(.Get, .Exact { path: "/telemetry/$block_key" }, 200u16, block.clone().into_vec()))
+    provide { http.Client.Stub(move cfg), std.sys.Clock.Fixed } {
+        let count = query_aggregate(test_config(), catalog, marrow.model.Query { signal: Option.Some("metrics"), metric: Option.Some("test.gauge"), labels: labels.clone(), start_ms: 0, end_ms: 10, op: "count" })?
+        assert count.count == 3u64 && count.value == Option.Some(3.0f64)
+        let sum = query_aggregate(test_config(), catalog, marrow.model.Query { signal: Option.Some("metrics"), metric: Option.Some("test.gauge"), labels: labels.clone(), start_ms: 0, end_ms: 10, op: "sum" })?
+        assert sum.count == 3u64 && sum.value == Option.Some(7.5f64)
+        let min = query_aggregate(test_config(), catalog, marrow.model.Query { signal: Option.Some("metrics"), metric: Option.Some("test.gauge"), labels: labels.clone(), start_ms: 0, end_ms: 10, op: "min" })?
+        assert min.value == Option.Some(1.5f64)
+        let max = query_aggregate(test_config(), catalog, marrow.model.Query { signal: Option.Some("metrics"), metric: Option.Some("test.gauge"), labels: labels.clone(), start_ms: 0, end_ms: 10, op: "max" })?
+        assert max.value == Option.Some(3.5f64)
+        let avg = query_aggregate(test_config(), catalog, marrow.model.Query { signal: Option.Some("metrics"), metric: Option.Some("test.gauge"), labels, start_ms: 0, end_ms: 10, op: "avg" })?
+        assert avg.count == 3u64 && avg.value == Option.Some(2.5f64)
+        assert http.ClientStubCtrl.request_count() == 5u64
     }
 }

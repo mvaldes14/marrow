@@ -1,0 +1,160 @@
+namespace marrow.otlp_logs
+
+struct Context {
+    scope_name: str
+    scope_version: str
+    resource_schema_url: str
+    scope_schema_url: str
+    resource_proto_hex: str
+    scope_proto_hex: str
+}
+
+fn options() -> proto.Options {
+    proto.Options {
+        max_message_bytes: 8_388_608u64
+        max_depth: 100u64
+        max_fields: 1_048_576u64
+        max_unknown_bytes: 8_388_608u64
+        discard_unknown: true
+    }
+}
+
+fn scope_info(payload: Vec<u8>) -> (str, str, Map<str, str>) fails { proto.Error } {
+    let name = ""
+    let version = ""
+    let attributes = Map.new<str, str>()
+    let r = proto.Reader.new(payload.view_of(), options())?
+    while r.next(payload.view_of())? is .Some(field) {
+        match field.number() {
+            1u32 if field.wire() is .LengthDelimited => name = r.string(payload.view_of(), field)?,
+            2u32 if field.wire() is .LengthDelimited => version = r.string(payload.view_of(), field)?,
+            3u32 if field.wire() is .LengthDelimited => {
+                let child = r.child(payload.view_of(), field)?
+                let pair = marrow.otlp.key_value(mut child, payload.view_of())?
+                if pair is .Some((key, value)) { attributes.insert(key, value) }
+            },
+            _ => (),
+        }
+    }
+    (name, version, attributes)
+}
+
+fn log_record(
+    payload: Vec<u8>,
+    resource_attributes: Map<str, str>,
+    scope_attributes: Map<str, str>,
+    context: Context,
+) -> Option<marrow.model.LogRecord> fails { proto.Error } {
+    let time_ns = 0u64
+    let observed_ns = 0u64
+    let severity_number = 0u32
+    let severity_text = ""
+    let trace_id_hex = ""
+    let span_id_hex = ""
+    let attributes = Map.new<str, str>()
+    let data = payload.view_of()
+    let r = proto.Reader.new(data, options())?
+    while r.next(data)? is .Some(field) {
+        match field.number() {
+            1u32 if field.wire() is .Fixed64 => time_ns = r.fixed64(data, field)?,
+            2u32 if field.wire() is .Varint => severity_number = r.int64(data, field)?.to_u32(),
+            3u32 if field.wire() is .LengthDelimited => severity_text = r.string(data, field)?,
+            6u32 if field.wire() is .LengthDelimited => {
+                let child = r.child(data, field)?
+                let pair = marrow.otlp.key_value(mut child, data)?
+                if pair is .Some((key, value)) { attributes.insert(key, value) }
+            },
+            9u32 if field.wire() is .LengthDelimited => trace_id_hex = std.enc.hex_str(r.bytes(data, field)?.view_of()),
+            10u32 if field.wire() is .LengthDelimited => span_id_hex = std.enc.hex_str(r.bytes(data, field)?.view_of()),
+            11u32 if field.wire() is .Fixed64 => observed_ns = r.fixed64(data, field)?,
+            _ => (),
+        }
+    }
+    let timestamp = if time_ns > 0u64 { time_ns } else { observed_ns }
+    if timestamp > 9_223_372_036_854_775_807u64 { return Option.None }
+    Option.Some(marrow.model.LogRecord {
+        time_ms: (timestamp / 1_000_000u64).to_i64()
+        observed_time_ms: (observed_ns / 1_000_000u64).to_i64()
+        severity_number
+        severity_text
+        trace_id_hex
+        span_id_hex
+        resource_attributes: resource_attributes.clone()
+        scope_attributes: scope_attributes.clone()
+        attributes
+        scope_name: context.scope_name.clone()
+        scope_version: context.scope_version.clone()
+        resource_schema_url: context.resource_schema_url.clone()
+        scope_schema_url: context.scope_schema_url.clone()
+        resource_proto_hex: context.resource_proto_hex.clone()
+        scope_proto_hex: context.scope_proto_hex.clone()
+        record_proto_hex: std.enc.hex_str(data)
+    })
+}
+
+fn scope_logs(
+    payload: Vec<u8>,
+    resource_attributes: Map<str, str>,
+    resource_schema_url: str,
+    resource_proto_hex: str,
+    mut out: Vec<marrow.model.LogRecord>,
+) fails { proto.Error } {
+    let scope_payload = Vec.new<u8>()
+    let scope_schema_url = ""
+    let record_payloads = Vec.new<Vec<u8>>()
+    let data = payload.view_of()
+    let r = proto.Reader.new(data, options())?
+    while r.next(data)? is .Some(field) {
+        match field.number() {
+            1u32 if field.wire() is .LengthDelimited => scope_payload = r.bytes(data, field)?,
+            2u32 if field.wire() is .LengthDelimited => record_payloads.push(r.bytes(data, field)?),
+            3u32 if field.wire() is .LengthDelimited => scope_schema_url = r.string(data, field)?,
+            _ => (),
+        }
+    }
+    let scope_proto_hex = std.enc.hex_str(scope_payload.view_of())
+    let (scope_name, scope_version, scope_attributes) = scope_info(scope_payload)?
+    let context = Context {
+        scope_name,
+        scope_version,
+        resource_schema_url: resource_schema_url.clone(),
+        scope_schema_url: scope_schema_url.clone(),
+        resource_proto_hex: resource_proto_hex.clone(),
+        scope_proto_hex,
+    }
+    for record_payload in record_payloads {
+        let record = log_record(record_payload, resource_attributes, scope_attributes, context)?
+        if record is .Some(found) { out.push(found) }
+    }
+}
+
+fn resource_logs(payload: Vec<u8>, mut out: Vec<marrow.model.LogRecord>) fails { proto.Error } {
+    let resource_payload = Vec.new<u8>()
+    let scope_payloads = Vec.new<Vec<u8>>()
+    let schema_url = ""
+    let data = payload.view_of()
+    let r = proto.Reader.new(data, options())?
+    while r.next(data)? is .Some(field) {
+        match field.number() {
+            1u32 if field.wire() is .LengthDelimited => resource_payload = r.bytes(data, field)?,
+            2u32 if field.wire() is .LengthDelimited => scope_payloads.push(r.bytes(data, field)?),
+            3u32 if field.wire() is .LengthDelimited => schema_url = r.string(data, field)?,
+            _ => (),
+        }
+    }
+    let resource_proto_hex = std.enc.hex_str(resource_payload.view_of())
+    let resource_reader = proto.Reader.new(resource_payload.view_of(), options())?
+    let resource_attributes = marrow.otlp.labels_from_attrs(mut resource_reader, resource_payload.view_of(), 1u32)?
+    for scope_payload in scope_payloads { scope_logs(scope_payload, resource_attributes, schema_url, resource_proto_hex, mut out)? }
+}
+
+pub fn decode_request(data: [u8]) -> Vec<marrow.model.LogRecord> fails { proto.Error } {
+    let out = Vec.new<marrow.model.LogRecord>()
+    let r = proto.Reader.new(data, options())?
+    while r.next(data)? is .Some(field) {
+        if field.number() == 1u32 && field.wire() is .LengthDelimited {
+            resource_logs(r.bytes(data, field)?, mut out)?
+        }
+    }
+    out
+}

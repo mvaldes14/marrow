@@ -1,12 +1,12 @@
 # Marrow
 
-Marrow v0.1 is a single-process numeric gauge store backed only by an S3-compatible bucket. Project contract: `docs/spec.md`; design: `docs/design.md`.
+Marrow v0.1 is a single-process S3-backed telemetry store. It accepts OTLP/HTTP protobuf metrics, logs, and traces, plus JSON metric batches. Project contract: `docs/spec.md`; design: `docs/design.md`.
 
 ## Status
 
-Minimal durable vertical slice, pinned to Blood 0.0.27. CLI supports a write batch, durable MRW1 block + commit, same-body replay, different-body conflict, raw range query, label filtering, and deterministic row ordering. CLI invocations recover remote commit pages before proceeding. The long-running HTTP service recovers once at startup, gates traffic on readiness, and updates its in-memory catalog after durable commits. No local telemetry state.
+Pinned to Blood 0.0.27. The service recovers three signal catalogs at startup and gates traffic on readiness. Metrics use MRW1 blocks; logs and spans use separate versioned typed blocks, preserving each OTLP record/span protobuf payload in hex for raw readback. All signals use the same immutable block + commit durability path and automatic bucket-root prefixes: `metrics/`, `logs/`, and `traces/`. No local telemetry state.
 
-HTTP surface: `GET /ready`, `POST /v1/write` and `POST /v1/query` use JSON; `POST /v1/metrics` accepts OTLP/HTTP protobuf numeric gauges. Both write routes persist through the same MRW1 block-and-commit storage path; raw OTLP protobuf is not stored as an object. Request bodies are capped at 8 MiB. Transient storage failures leave service unready until recovery succeeds; detected committed-data corruption keeps process unready. Aggregates, full failure-injection matrix, 10M acceptance run, and broad S3/TLS support remain deferred. This is an evaluation prototype, not production-ready. SigV4 uses Blood `std.crypto` SHA-256/HMAC, which is unaudited; use only with synthetic data in trusted lab.
+HTTP surface: `GET /ready`; JSON `POST /v1/write` and shared JSON `POST /v1/query`; OTLP/HTTP protobuf `POST /v1/metrics`, `/v1/logs`, and `/v1/traces`. Metric queries support raw, min, max, sum, avg, and count; logs/traces support bounded raw readback by time and stringified attributes. Request bodies are capped at 8 MiB. Full failure-injection matrix, broad OTLP field filtering, and general S3/TLS support remain deferred. This is an evaluation prototype, not production-ready. SigV4 uses Blood `std.crypto` SHA-256/HMAC, which is unaudited; use only with synthetic data in trusted lab.
 
 ## Local MinIO run
 
@@ -35,18 +35,18 @@ MARROW_BUCKET=telemetry scripts/minio-roundtrip.sh
 MARROW_BUCKET=telemetry scripts/http-minio-smoke.sh
 ```
 
-Commands are `marrow probe`, `marrow ready`, `marrow write`, `marrow query`, and `marrow serve`. CLI storage commands take endpoint, bucket, and prefix. Query supports `op: "raw"` only. S3 endpoint is HTTP-only here; TLS and general S3 interoperability are not validated.
+Commands are `marrow probe`, `marrow ready`, `marrow write`, `marrow query`, and `marrow serve`. CLI storage commands take endpoint, bucket, and prefix; the server takes a bucket and routes data into signal-specific roots. Query supports raw reads and `min`, `max`, `sum`, `avg`, and `count` aggregates. S3 endpoint is HTTP-only here; TLS and general S3 interoperability are not validated.
 
 Run long-lived HTTP service on loopback:
 
 ```sh
-.build/marrow serve --listen 127.0.0.1:7400 --storage s3://telemetry/marrow-test --endpoint http://127.0.0.1:9000
+.build/marrow serve --listen 127.0.0.1:7400 --storage s3://telemetry --endpoint http://127.0.0.1:9000
 curl -i http://127.0.0.1:7400/ready
 curl -i -H 'Content-Type: application/json' --data-binary @tests/fixtures/write-batch.json http://127.0.0.1:7400/v1/write
 curl -i -H 'Content-Type: application/json' --data-binary @tests/fixtures/query-raw.json http://127.0.0.1:7400/v1/query
 ```
 
-Listener defaults to loopback; `0.0.0.0` is accepted for explicitly isolated container networks. During recovery or after a storage failure, `/ready` returns 503 and write/query/metrics return 503. First new write returns 201; byte-identical replay returns 200. This endpoint has no authentication; keep it on trusted local interfaces.
+Listener defaults to loopback; `0.0.0.0` is accepted for explicitly isolated container networks. During recovery or after a storage failure, `/ready` returns 503 and write/query/metrics/logs/traces return 503. First new write returns 201; byte-identical replay returns 200. This endpoint has no authentication; keep it on trusted local interfaces.
 
 ## Docker integration and OTLP telemetry
 
@@ -57,16 +57,17 @@ docker compose up --build --abort-on-container-exit integration
 docker compose down
 ```
 
-Silo API/console bind to host loopback on ports 9000/9001. Marrow accepts numeric gauge metrics over OTLP/HTTP protobuf at `/v1/metrics`. Compose stores these under the signal prefix `metrics` in bucket `telemetry` (`metrics/blocks/...` and `metrics/commits/...` object keys); `otlp` describes the ingest protocol, not storage layout. Run OpenTelemetry `telemetrygen` on demand (default 10 generated data points):
+Silo API/console bind to host loopback on ports 9000/9001. Marrow accepts numeric gauge metrics, logs, and spans over OTLP/HTTP protobuf at `/v1/metrics`, `/v1/logs`, and `/v1/traces`. Bucket-only storage config routes signals to top-level `metrics/`, `logs/`, and `traces/` keys; `otlp` is transport, not storage layout. Run OpenTelemetry `telemetrygen` on demand:
 
 ```sh
 docker compose --profile telemetry up -d --build marrow-otlp
 docker compose --profile telemetry run --rm telemetrygen metrics --otlp-http --otlp-insecure --otlp-endpoint marrow-otlp:7400 --metrics 10
 docker compose --profile telemetry exec marrow-otlp marrow query http://minio:9000 telemetry metrics /opt/marrow/tests/fixtures/query-otlp-generated.json
+scripts/otlp-signals-smoke.sh # sends logs/spans, restarts Marrow, verifies identical raw readback
 docker compose --profile telemetry down
 ```
 
-Query returns generated `gen` gauge samples read back from Silo’s MinIO-compatible S3 bucket, verifying durable OTLP ingest rather than generator delivery alone. Use `--metrics 100` to request more points. OTLP gRPC, sums, histograms, and exponential histograms are not supported. The test services stay on Compose’s private network; credentials are fixed test-only values. Keep S3 ports off untrusted networks.
+Queries return generated metrics, log records, and spans read from Silo after commit. Log and span responses include parsed time/attributes plus the complete per-record OTLP protobuf payload as hex. Use `--metrics 100` for more points. OTLP gRPC, metric sums, histograms, and exponential histograms remain unsupported. The test services stay on Compose’s private network; credentials are fixed test-only values. Keep S3 ports off untrusted networks.
 
 ## Development
 

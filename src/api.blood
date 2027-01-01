@@ -6,6 +6,10 @@ pub struct RuntimeState {
     config: marrow.s3.Config
     prefix: str
     catalog: Option<marrow.catalog.Catalog>
+    logs_catalog: Option<marrow.catalog.Catalog>
+    traces_catalog: Option<marrow.catalog.Catalog>
+    logs_prefix: str
+    traces_prefix: str
     ready: bool
     integrity_failed: bool
 }
@@ -15,29 +19,44 @@ pub fn new_state(move config: marrow.s3.Config, move prefix: str) -> std.sync.Sh
         config
         prefix
         catalog: Option.None
+        logs_catalog: Option.None
+        traces_catalog: Option.None
+        logs_prefix: "logs"
+        traces_prefix: "traces"
         ready: false
         integrity_failed: false
     })
+}
+
+fn recover_catalog(config: marrow.s3.Config, prefix: str) -> Option<marrow.catalog.Catalog> needs { http.Client, std.sys.Clock } {
+    let recovered: Option<marrow.catalog.Catalog> = try {
+        Option.Some(marrow.engine.recover(config, prefix)?)
+    } catch {
+        http.ClientError.Request { .. } | http.ClientError.Response { .. } => Option.None,
+        http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => Option.None,
+        std.NotFound { .. } | std.Malformed { .. } | std.json.Bad { .. } => Option.None,
+        marrow.s3.StatusError { .. } | marrow.engine.InvalidBatch { .. } | marrow.engine.Corrupt { .. } => Option.None,
+    }
+    recovered
 }
 
 pub fn recover_if_unready(state: view std.sync.Shared<std.sync.Mutex<RuntimeState>>) -> bool needs { http.Client, std.sys.Clock } {
     std.sync.Shared.try_with_mutex<RuntimeState, bool>(state, |mut runtime: RuntimeState| -> bool {
         if runtime.ready { return true }
         if runtime.integrity_failed { return false }
-        let recovered: Option<marrow.catalog.Catalog> = try {
-            Option.Some(marrow.engine.recover(runtime.config, runtime.prefix)?)
-        } catch {
-            http.ClientError.Request { .. } | http.ClientError.Response { .. } => Option.None,
-            http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => Option.None,
-            std.NotFound { .. } | std.Malformed { .. } | std.json.Bad { .. } => Option.None,
-            marrow.s3.StatusError { .. } | marrow.engine.InvalidBatch { .. } | marrow.engine.Corrupt { .. } => Option.None,
-        }
-        if recovered is .Some(catalog) {
-            runtime.catalog = Option.Some(catalog)
+        let recovered_metrics = recover_catalog(runtime.config, runtime.prefix)
+        let recovered_logs = recover_catalog(runtime.config, runtime.logs_prefix)
+        let recovered_traces = recover_catalog(runtime.config, runtime.traces_prefix)
+        if recovered_metrics is .Some(metrics) && recovered_logs is .Some(logs) && recovered_traces is .Some(traces) {
+            runtime.catalog = Option.Some(metrics)
+            runtime.logs_catalog = Option.Some(logs)
+            runtime.traces_catalog = Option.Some(traces)
             runtime.ready = true
             true
         } else {
             runtime.catalog = Option.None
+            runtime.logs_catalog = Option.None
+            runtime.traces_catalog = Option.None
             runtime.ready = false
             false
         }
@@ -49,6 +68,8 @@ pub layer App(state: std.sync.Shared<std.sync.Mutex<RuntimeState>>): http.App ne
         b.add_endpoint(http.Endpoint.with_max_body(http.post_route("/v1/write"), MAX_BODY_BYTES), 1u32)?
         b.add_endpoint(http.Endpoint.with_max_body(http.post_route("/v1/query"), MAX_BODY_BYTES), 2u32)?
         b.add_endpoint(http.Endpoint.with_max_body(http.post_route("/v1/metrics"), MAX_BODY_BYTES), 4u32)?
+        b.add_endpoint(http.Endpoint.with_max_body(http.post_route("/v1/logs"), MAX_BODY_BYTES), 5u32)?
+        b.add_endpoint(http.Endpoint.with_max_body(http.post_route("/v1/traces"), MAX_BODY_BYTES), 6u32)?
         b.add_endpoint(http.get_route("/ready"), 3u32)?
     }
 
@@ -59,6 +80,8 @@ pub layer App(state: std.sync.Shared<std.sync.Mutex<RuntimeState>>): http.App ne
             2u32 => handle_query(state, req)
             3u32 => handle_ready(state)
             4u32 => handle_metrics(state, req)
+            5u32 => handle_logs(state, req)
+            6u32 => handle_traces(state, req)
             _ => http.Response.status(404u16),
         }
     }
@@ -101,22 +124,25 @@ fn parse_query(raw: [u8]) -> Option<marrow.model.Query> {
 fn unavailable(mut runtime: RuntimeState) {
     runtime.ready = false
     runtime.catalog = Option.None
+    runtime.logs_catalog = Option.None
+    runtime.traces_catalog = Option.None
 }
 
 fn corrupt_data(mut runtime: RuntimeState) {
     runtime.ready = false
     runtime.catalog = Option.None
+    runtime.logs_catalog = Option.None
+    runtime.traces_catalog = Option.None
     runtime.integrity_failed = true
 }
 
 fn handle_ready(state: view std.sync.Shared<std.sync.Mutex<RuntimeState>>) -> http.Response {
     let response = std.sync.Shared.try_with_mutex<RuntimeState, http.Response>(state, |mut runtime: RuntimeState| -> http.Response {
         if runtime.ready {
-            let count = match runtime.catalog {
-                .Some(catalog) => marrow.catalog.count(catalog),
-                .None => 0u64,
-            }
-            http.Response.json(200u16, marrow.model.ReadyResult { ready: true, commit_count: count })
+            let metrics_count = match runtime.catalog { .Some(catalog) => marrow.catalog.count(catalog), .None => 0u64 }
+            let logs_count = match runtime.logs_catalog { .Some(catalog) => marrow.catalog.count(catalog), .None => 0u64 }
+            let traces_count = match runtime.traces_catalog { .Some(catalog) => marrow.catalog.count(catalog), .None => 0u64 }
+            http.Response.json(200u16, marrow.model.ReadyResult { ready: true, commit_count: metrics_count + logs_count + traces_count })
         } else {
             http.Response.json(503u16, marrow.model.ReadyResult { ready: false, commit_count: 0u64 })
         }
@@ -171,7 +197,7 @@ fn handle_write(state: view std.sync.Shared<std.sync.Mutex<RuntimeState>>, req: 
 
 fn handle_query(state: view std.sync.Shared<std.sync.Mutex<RuntimeState>>, req: http.Request) -> http.Response needs { http.Client, std.sys.Clock } {
     let response = std.sync.Shared.try_with_mutex<RuntimeState, http.Response>(state, |mut runtime: RuntimeState| -> http.Response {
-        if !runtime.ready || runtime.catalog is .None {
+        if !runtime.ready {
             return error(503u16, "not_ready", "catalog recovery incomplete")
         }
         if !json_content_type(req) {
@@ -181,14 +207,79 @@ fn handle_query(state: view std.sync.Shared<std.sync.Mutex<RuntimeState>>, req: 
         let Some(query) = parse_query(raw) else {
             return error(400u16, "invalid_request", "request body must be valid JSON query")
         }
-        let Some(catalog) = runtime.catalog else {
-            return error(503u16, "not_ready", "catalog recovery incomplete")
+        let signal = query.signal ?? "metrics"
+        if signal == "logs" {
+            let Some(catalog) = runtime.logs_catalog else { return error(503u16, "not_ready", "logs catalog recovery incomplete") }
+            let result = try { marrow.engine.query_logs(runtime.config, catalog, query)? } catch {
+                marrow.engine.InvalidBatch { .. } => return error(400u16, "invalid_request", "invalid logs raw query"),
+                marrow.engine.TooManyMatches { .. } => return error(413u16, "result_too_large", "query exceeds 10000 log records"),
+                marrow.engine.Corrupt { .. } | std.Malformed { .. } | std.json.Bad { .. } => {
+                    corrupt_data(mut runtime)
+                    return error(500u16, "corrupt_data", "stored logs data is corrupt")
+                },
+                std.NotFound { .. } => {
+                    corrupt_data(mut runtime)
+                    return error(500u16, "corrupt_data", "committed logs block is missing")
+                },
+                http.ClientError.Request { .. } | http.ClientError.Response { .. } | http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken | marrow.s3.StatusError { .. } => {
+                    unavailable(mut runtime)
+                    return error(503u16, "storage_unavailable", "object storage request failed")
+                },
+            }
+            return http.Response.json(200u16, result)
+        }
+        if signal == "traces" {
+            let Some(catalog) = runtime.traces_catalog else { return error(503u16, "not_ready", "traces catalog recovery incomplete") }
+            let result = try { marrow.engine.query_traces(runtime.config, catalog, query)? } catch {
+                marrow.engine.InvalidBatch { .. } => return error(400u16, "invalid_request", "invalid traces raw query"),
+                marrow.engine.TooManyMatches { .. } => return error(413u16, "result_too_large", "query exceeds 10000 spans"),
+                marrow.engine.Corrupt { .. } | std.Malformed { .. } | std.json.Bad { .. } => {
+                    corrupt_data(mut runtime)
+                    return error(500u16, "corrupt_data", "stored traces data is corrupt")
+                },
+                std.NotFound { .. } => {
+                    corrupt_data(mut runtime)
+                    return error(500u16, "corrupt_data", "committed traces block is missing")
+                },
+                http.ClientError.Request { .. } | http.ClientError.Response { .. } | http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken | marrow.s3.StatusError { .. } => {
+                    unavailable(mut runtime)
+                    return error(503u16, "storage_unavailable", "object storage request failed")
+                },
+            }
+            return http.Response.json(200u16, result)
+        }
+        if signal != "metrics" { return error(400u16, "invalid_request", "signal must be metrics, logs, or traces") }
+        let Some(catalog) = runtime.catalog else { return error(503u16, "not_ready", "metrics catalog recovery incomplete") }
+        if query.op == "raw" {
+            let result = try {
+                marrow.engine.query_raw(runtime.config, catalog, query)?
+            } catch {
+                marrow.engine.InvalidBatch { .. } => return error(400u16, "invalid_request", "query violates raw-query constraints"),
+                marrow.engine.TooManyMatches { .. } => return error(413u16, "result_too_large", "query exceeds 10000 matching samples"),
+                marrow.engine.Corrupt { .. } => {
+                    corrupt_data(mut runtime)
+                    return error(500u16, "corrupt_data", "stored telemetry block is corrupt")
+                },
+                std.NotFound { .. } => {
+                    corrupt_data(mut runtime)
+                    return error(500u16, "corrupt_data", "committed telemetry block is missing")
+                },
+                std.Malformed { .. } => {
+                    corrupt_data(mut runtime)
+                    return error(500u16, "corrupt_data", "stored telemetry block is malformed")
+                },
+                http.ClientError.Request { .. } | http.ClientError.Response { .. } | http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken | marrow.s3.StatusError { .. } => {
+                    unavailable(mut runtime)
+                    return error(503u16, "storage_unavailable", "object storage request failed")
+                },
+            }
+            return http.Response.json(200u16, result)
         }
         let result = try {
-            marrow.engine.query_raw(runtime.config, catalog, query)?
+            marrow.engine.query_aggregate(runtime.config, catalog, query)?
         } catch {
-            marrow.engine.InvalidBatch { .. } => return error(400u16, "invalid_request", "query violates raw-query constraints"),
-            marrow.engine.TooManyMatches { .. } => return error(413u16, "result_too_large", "query exceeds 10000 matching samples"),
+            marrow.engine.InvalidBatch { .. } => return error(400u16, "invalid_request", "query violates aggregate-query constraints"),
+            marrow.engine.NonFiniteAggregate { .. } => return error(422u16, "invalid_result", "aggregate result is not finite"),
             marrow.engine.Corrupt { .. } => {
                 corrupt_data(mut runtime)
                 return error(500u16, "corrupt_data", "stored telemetry block is corrupt")
@@ -255,6 +346,102 @@ fn handle_metrics(state: view std.sync.Shared<std.sync.Mutex<RuntimeState>>, req
             }
             runtime.catalog = Option.Some(marrow.catalog.install(move catalog, move outcome.commit))
         }
+        http.Response.bytes(200u16, Vec.new<u8>()).with_content_type("application/x-protobuf")
+    })
+    response ?? error(429u16, "busy", "another request is active")
+}
+
+fn handle_logs(state: view std.sync.Shared<std.sync.Mutex<RuntimeState>>, req: http.Request) -> http.Response needs { http.Client, std.sys.Clock } {
+    let response = std.sync.Shared.try_with_mutex<RuntimeState, http.Response>(state, |mut runtime: RuntimeState| -> http.Response {
+        if !runtime.ready || runtime.logs_catalog is .None { return error(503u16, "not_ready", "catalog recovery incomplete") }
+        let raw = req.body_bytes()
+        if raw.len() == 0u64 { return http.Response.status(400u16) }
+        if !protobuf_content_type(req) { return http.Response.status(415u16) }
+        let records: Option<Vec<marrow.model.LogRecord>> = try {
+            Option.Some(marrow.otlp_logs.decode_request(raw)?)
+        } catch {
+            proto.Error { at, fault: _ } => return http.Response.text(400u16, "invalid OTLP logs protobuf at byte ${at}"),
+        }
+        let Some(records) = records else { return http.Response.text(400u16, "invalid OTLP logs request") }
+        if records.is_empty() || records.len() > 50000u64 { return http.Response.text(400u16, "OTLP logs request has no supported records or exceeds record limit") }
+        let min_ms = records[0].time_ms
+        let max_ms = records[0].time_ms
+        for record in records {
+            if record.time_ms < min_ms { min_ms = record.time_ms }
+            if record.time_ms > max_ms { max_ms = record.time_ms }
+        }
+        let count = records.len().to_u32()
+        let encoded = try { marrow.log_codec.encode(records)? } catch { std.Malformed { .. } => return error(400u16, "invalid_request", "OTLP logs block exceeds supported constraints") }
+        let digest = std.enc.hex_str(std.crypto.sha256(raw))
+        let batch_id = "otlp-${digest[0..40]}"
+        let outcome = try {
+            marrow.engine.write_encoded(runtime.config, runtime.logs_prefix, raw, batch_id, "logs", min_ms, max_ms, count, encoded)?
+        } catch {
+            marrow.engine.Conflict { .. } => return error(409u16, "batch_conflict", "OTLP logs request conflicts with existing batch"),
+            marrow.engine.InvalidBatch { .. } => return error(400u16, "invalid_request", "OTLP logs batch violates Marrow constraints"),
+            marrow.engine.Corrupt { .. } | std.NotFound { .. } | std.Malformed { .. } | std.json.Bad { .. } => {
+                corrupt_data(mut runtime)
+                return error(500u16, "corrupt_data", "stored logs data is corrupt")
+            },
+            http.ClientError.Request { .. } | http.ClientError.Response { .. } | http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken | marrow.s3.StatusError { .. } => {
+                unavailable(mut runtime)
+                return error(503u16, "storage_unavailable", "object storage request failed")
+            },
+        }
+        let catalog_option = std.Option.take(mut runtime.logs_catalog)
+        let Some(catalog) = catalog_option else {
+            unavailable(mut runtime)
+            return error(503u16, "not_ready", "logs catalog recovery incomplete")
+        }
+        runtime.logs_catalog = Option.Some(marrow.catalog.install(move catalog, move outcome.commit))
+        http.Response.bytes(200u16, Vec.new<u8>()).with_content_type("application/x-protobuf")
+    })
+    response ?? error(429u16, "busy", "another request is active")
+}
+
+fn handle_traces(state: view std.sync.Shared<std.sync.Mutex<RuntimeState>>, req: http.Request) -> http.Response needs { http.Client, std.sys.Clock } {
+    let response = std.sync.Shared.try_with_mutex<RuntimeState, http.Response>(state, |mut runtime: RuntimeState| -> http.Response {
+        if !runtime.ready || runtime.traces_catalog is .None { return error(503u16, "not_ready", "catalog recovery incomplete") }
+        let raw = req.body_bytes()
+        if raw.len() == 0u64 { return http.Response.status(400u16) }
+        if !protobuf_content_type(req) { return http.Response.status(415u16) }
+        let records: Option<Vec<marrow.model.SpanRecord>> = try {
+            Option.Some(marrow.otlp_traces.decode_request(raw)?)
+        } catch {
+            proto.Error { at, fault: _ } => return http.Response.text(400u16, "invalid OTLP traces protobuf at byte ${at}"),
+        }
+        let Some(records) = records else { return http.Response.text(400u16, "invalid OTLP traces request") }
+        if records.is_empty() || records.len() > 50000u64 { return http.Response.text(400u16, "OTLP traces request has no supported spans or exceeds record limit") }
+        let min_ms = records[0].start_ms
+        let max_ms = records[0].start_ms
+        for record in records {
+            if record.start_ms < min_ms { min_ms = record.start_ms }
+            if record.start_ms > max_ms { max_ms = record.start_ms }
+        }
+        let count = records.len().to_u32()
+        let encoded = try { marrow.trace_codec.encode(records)? } catch { std.Malformed { .. } => return error(400u16, "invalid_request", "OTLP traces block exceeds supported constraints") }
+        let digest = std.enc.hex_str(std.crypto.sha256(raw))
+        let batch_id = "otlp-${digest[0..40]}"
+        let outcome = try {
+            marrow.engine.write_encoded(runtime.config, runtime.traces_prefix, raw, batch_id, "traces", min_ms, max_ms, count, encoded)?
+        } catch {
+            marrow.engine.Conflict { .. } => return error(409u16, "batch_conflict", "OTLP traces request conflicts with existing batch"),
+            marrow.engine.InvalidBatch { .. } => return error(400u16, "invalid_request", "OTLP traces batch violates Marrow constraints"),
+            marrow.engine.Corrupt { .. } | std.NotFound { .. } | std.Malformed { .. } | std.json.Bad { .. } => {
+                corrupt_data(mut runtime)
+                return error(500u16, "corrupt_data", "stored traces data is corrupt")
+            },
+            http.ClientError.Request { .. } | http.ClientError.Response { .. } | http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken | marrow.s3.StatusError { .. } => {
+                unavailable(mut runtime)
+                return error(503u16, "storage_unavailable", "object storage request failed")
+            },
+        }
+        let catalog_option = std.Option.take(mut runtime.traces_catalog)
+        let Some(catalog) = catalog_option else {
+            unavailable(mut runtime)
+            return error(503u16, "not_ready", "traces catalog recovery incomplete")
+        }
+        runtime.traces_catalog = Option.Some(marrow.catalog.install(move catalog, move outcome.commit))
         http.Response.bytes(200u16, Vec.new<u8>()).with_content_type("application/x-protobuf")
     })
     response ?? error(429u16, "busy", "another request is active")

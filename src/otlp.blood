@@ -5,7 +5,7 @@ pub struct MetricBatch {
     pub samples: Vec<marrow.model.Sample>
 }
 
-fn key_value(mut r: proto.Reader, data: [u8]) -> Option<(str, str)> fails { proto.Error } {
+pub fn key_value(mut r: proto.Reader, data: [u8]) -> Option<(str, str)> fails { proto.Error } {
     let key = ""
     let value = ""
     let has_value = false
@@ -30,7 +30,7 @@ fn key_value(mut r: proto.Reader, data: [u8]) -> Option<(str, str)> fails { prot
     if key.len() > 0 && has_value { Option.Some((key, value)) } else { Option.None }
 }
 
-fn labels_from_attrs(mut r: proto.Reader, data: [u8], field_number: u32) -> Map<str, str> fails { proto.Error } {
+pub fn labels_from_attrs(mut r: proto.Reader, data: [u8], field_number: u32) -> Map<str, str> fails { proto.Error } {
     let labels = Map.new<str, str>()
     while r.next(data)? is .Some(field) {
         if field.number() == field_number && field.wire() is .LengthDelimited {

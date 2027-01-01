@@ -15,6 +15,8 @@ test "HTTP API gates traffic on recovery and maps request errors" {
 
         std.sync.Shared.with_mutex<RuntimeState, ()>(state, |mut runtime: RuntimeState| {
             runtime.catalog = Option.Some(marrow.catalog.Catalog { prefix: "review", commits: Vec.new<marrow.model.Commit>() })
+            runtime.logs_catalog = Option.Some(marrow.catalog.Catalog { prefix: "logs", commits: Vec.new<marrow.model.Commit>() })
+            runtime.traces_catalog = Option.Some(marrow.catalog.Catalog { prefix: "traces", commits: Vec.new<marrow.model.Commit>() })
             runtime.ready = true
         })
         let ready = http.call(http.Method.Get, "/ready")
@@ -28,6 +30,16 @@ test "HTTP API gates traffic on recovery and maps request errors" {
 
         let empty_otlp = http.call(http.Method.Post, "/v1/metrics", "Content-Type: application/x-protobuf", "")
         assert empty_otlp.status == 400u16
+
+        let unsupported_logs = http.call(http.Method.Post, "/v1/logs", "Content-Type: text/plain", "{}")
+        assert unsupported_logs.status == 415u16
+        let empty_logs = http.call(http.Method.Post, "/v1/logs", "Content-Type: application/x-protobuf", "")
+        assert empty_logs.status == 400u16
+
+        let unsupported_traces = http.call(http.Method.Post, "/v1/traces", "Content-Type: text/plain", "{}")
+        assert unsupported_traces.status == 415u16
+        let empty_traces = http.call(http.Method.Post, "/v1/traces", "Content-Type: application/x-protobuf", "")
+        assert empty_traces.status == 400u16
 
         let malformed = http.call(http.Method.Post, "/v1/query", "Content-Type: application/json", "{")
         assert malformed.status == 400u16
