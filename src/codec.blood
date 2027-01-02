@@ -7,6 +7,13 @@ struct Block {
     values: Vec<f64>
 }
 
+pub struct DecodedBlock {
+    pub series: Vec<Map<str, str>>
+    pub series_ids: Vec<u32>
+    pub timestamps: Vec<i64>
+    pub values: Vec<f64>
+}
+
 pub fn labels_key(labels: Map<str, str>) -> str fails { std.NotFound } {
     let keys = Vec.new<str>()
     for key in labels.keys_view() { keys.push(key.clone()) }
@@ -108,7 +115,7 @@ fn read_string(bytes: [u8], mut at: u64) -> str fails { std.Malformed } {
     value
 }
 
-pub fn decode(bytes: [u8]) -> Vec<marrow.model.Sample> fails { std.Malformed } {
+pub fn decode_block(bytes: [u8]) -> DecodedBlock fails { std.Malformed } {
     if bytes.len() < 12u64 { fail std.Malformed { at: 0 } }
     if bytes[0] != 77u8 || bytes[1] != 82u8 || bytes[2] != 87u8 || bytes[3] != 49u8 { fail std.Malformed { at: 0 } }
     let at = 4u64
@@ -147,15 +154,7 @@ pub fn decode(bytes: [u8]) -> Vec<marrow.model.Sample> fails { std.Malformed } {
         values.push(value)
     }
     if at != bytes.len() { fail std.Malformed { at } }
-    let samples = Vec.new<marrow.model.Sample>()
-    for i in 0u64..row_count {
-        samples.push(marrow.model.Sample {
-            ts_ms: timestamps[i]
-            labels: series[ids[i].to_u64()].clone()
-            value: values[i]
-        })
-    }
-    samples
+    DecodedBlock { series, series_ids: ids, timestamps, values }
 }
 
 test "MRW1 round trips labels and values" {
@@ -168,13 +167,13 @@ test "MRW1 round trips labels and values" {
         samples: [marrow.model.Sample { ts_ms: 12, labels, value: 2.5 }].to_vec()
     }
     let bytes = encode(batch)?
-    let decoded = decode(bytes.view_of())?
-    assert decoded.len() == 1u64
-    assert decoded[0].ts_ms == 12i64
-    assert decoded[0].value == 2.5f64
-    assert decoded[0].labels.get("node")? == "eva01"
+    let decoded = decode_block(bytes.view_of())?
+    assert decoded.series_ids.len() == 1u64
+    assert decoded.timestamps[0] == 12i64
+    assert decoded.values[0] == 2.5f64
+    assert decoded.series[decoded.series_ids[0].to_u64()].get("node")? == "eva01"
 }
 
 test "MRW1 rejects truncated blocks and trailing bytes" {
-    assert try { decode([77u8, 82u8, 87u8, 49u8])?; false } catch { std.Malformed { .. } => true }
+    assert try { decode_block([77u8, 82u8, 87u8, 49u8])?; false } catch { std.Malformed { .. } => true }
 }

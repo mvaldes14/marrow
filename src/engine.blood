@@ -254,22 +254,40 @@ fn matches_labels(query: Map<str, str>, sample: Map<str, str>) -> bool {
     true
 }
 
-fn hit_before(a: Hit, b: Hit) -> bool {
-    if a.sample.ts_ms != b.sample.ts_ms { return a.sample.ts_ms < b.sample.ts_ms }
-    if a.batch_id != b.batch_id { return a.batch_id < b.batch_id }
-    a.position < b.position
+fn matching_series(query: Map<str, str>, series: Vec<Map<str, str>>) -> Vec<bool> {
+    let matches = Vec.new<bool>()
+    for i in 0u64..series.len() { matches.push(matches_labels(query, series[i])) }
+    matches
 }
 
-fn log_hit_before(a: LogHit, b: LogHit) -> bool {
-    if a.record.time_ms != b.record.time_ms { return a.record.time_ms < b.record.time_ms }
-    if a.batch_id != b.batch_id { return a.batch_id < b.batch_id }
-    a.position < b.position
+fn hit_order(a: Hit, b: Hit) -> std.Ordering {
+    if a.sample.ts_ms < b.sample.ts_ms { return .Less }
+    if a.sample.ts_ms > b.sample.ts_ms { return .Greater }
+    if a.batch_id < b.batch_id { return .Less }
+    if a.batch_id > b.batch_id { return .Greater }
+    if a.position < b.position { return .Less }
+    if a.position > b.position { return .Greater }
+    .Equal
 }
 
-fn trace_hit_before(a: TraceHit, b: TraceHit) -> bool {
-    if a.record.start_ms != b.record.start_ms { return a.record.start_ms < b.record.start_ms }
-    if a.batch_id != b.batch_id { return a.batch_id < b.batch_id }
-    a.position < b.position
+fn log_hit_order(a: LogHit, b: LogHit) -> std.Ordering {
+    if a.record.time_ms < b.record.time_ms { return .Less }
+    if a.record.time_ms > b.record.time_ms { return .Greater }
+    if a.batch_id < b.batch_id { return .Less }
+    if a.batch_id > b.batch_id { return .Greater }
+    if a.position < b.position { return .Less }
+    if a.position > b.position { return .Greater }
+    .Equal
+}
+
+fn trace_hit_order(a: TraceHit, b: TraceHit) -> std.Ordering {
+    if a.record.start_ms < b.record.start_ms { return .Less }
+    if a.record.start_ms > b.record.start_ms { return .Greater }
+    if a.batch_id < b.batch_id { return .Less }
+    if a.batch_id > b.batch_id { return .Greater }
+    if a.position < b.position { return .Less }
+    if a.position > b.position { return .Greater }
+    .Equal
 }
 
 fn matches_signal_attributes(
@@ -303,25 +321,26 @@ pub fn query_aggregate(
     for commit in catalog.commits {
         if !valid_commit(commit, prefix) { fail Corrupt {} }
         if commit.metric == metric && commit.max_ms >= query.start_ms && commit.min_ms < query.end_ms {
-            let block = marrow.s3.get(config, commit.block_key)?
-            if block.len() != commit.byte_length || std.enc.hex_str(std.crypto.sha256(block.view_of())) != commit.block_sha256 { fail Corrupt {} }
-            let samples = marrow.codec.decode(block.view_of())?
-            if samples.len() != commit.count.to_u64() || samples.is_empty() { fail Corrupt {} }
-            let min_ms = samples[0].ts_ms
-            let max_ms = samples[0].ts_ms
-            for sample in samples {
-                if sample.ts_ms < min_ms { min_ms = sample.ts_ms }
-                if sample.ts_ms > max_ms { max_ms = sample.ts_ms }
-            }
-            if min_ms != commit.min_ms || max_ms != commit.max_ms { fail Corrupt {} }
-            for sample in samples {
-                if sample.ts_ms >= query.start_ms && sample.ts_ms < query.end_ms && matches_labels(query.labels, sample.labels) {
+            let bytes = marrow.s3.get(config, commit.block_key)?
+            if bytes.len() != commit.byte_length || std.enc.hex_str(std.crypto.sha256(bytes.view_of())) != commit.block_sha256 { fail Corrupt {} }
+            let block = marrow.codec.decode_block(bytes.view_of())?
+            if block.series_ids.len() != commit.count.to_u64() || block.series_ids.is_empty() { fail Corrupt {} }
+            let min_ms = block.timestamps[0]
+            let max_ms = block.timestamps[0]
+            let series_matches = matching_series(query.labels, block.series)
+            for i in 0u64..block.series_ids.len() {
+                let ts_ms = block.timestamps[i]
+                if ts_ms < min_ms { min_ms = ts_ms }
+                if ts_ms > max_ms { max_ms = ts_ms }
+                let value = block.values[i]
+                if ts_ms >= query.start_ms && ts_ms < query.end_ms && series_matches[block.series_ids[i].to_u64()] {
                     count += 1u64
-                    sum += sample.value
-                    minimum = match minimum { .Some(value) => Option.Some(if sample.value < value { sample.value } else { value }), .None => Option.Some(sample.value) }
-                    maximum = match maximum { .Some(value) => Option.Some(if sample.value > value { sample.value } else { value }), .None => Option.Some(sample.value) }
+                    sum += value
+                    minimum = match minimum { .Some(current) => Option.Some(if value < current { value } else { current }), .None => Option.Some(value) }
+                    maximum = match maximum { .Some(current) => Option.Some(if value > current { value } else { current }), .None => Option.Some(value) }
                 }
             }
+            if min_ms != commit.min_ms || max_ms != commit.max_ms { fail Corrupt {} }
         }
     }
     let value: Option<f64> = if count == 0u64 {
@@ -352,31 +371,28 @@ pub fn query_raw(
     for commit in catalog.commits {
         if !valid_commit(commit, prefix) { fail Corrupt {} }
         if commit.metric == metric && commit.max_ms >= query.start_ms && commit.min_ms < query.end_ms {
-            let block = marrow.s3.get(config, commit.block_key)?
-            if block.len() != commit.byte_length || std.enc.hex_str(std.crypto.sha256(block.view_of())) != commit.block_sha256 { fail Corrupt {} }
-            let samples = marrow.codec.decode(block.view_of())?
-            if samples.len() != commit.count.to_u64() || samples.is_empty() { fail Corrupt {} }
-            let min_ms = samples[0].ts_ms
-            let max_ms = samples[0].ts_ms
-            for sample in samples {
-                if sample.ts_ms < min_ms { min_ms = sample.ts_ms }
-                if sample.ts_ms > max_ms { max_ms = sample.ts_ms }
-            }
-            if min_ms != commit.min_ms || max_ms != commit.max_ms { fail Corrupt {} }
-            for i in 0u64..samples.len() {
-                let sample = samples[i].clone()
-                if sample.ts_ms >= query.start_ms && sample.ts_ms < query.end_ms && matches_labels(query.labels, sample.labels) {
+            let bytes = marrow.s3.get(config, commit.block_key)?
+            if bytes.len() != commit.byte_length || std.enc.hex_str(std.crypto.sha256(bytes.view_of())) != commit.block_sha256 { fail Corrupt {} }
+            let block = marrow.codec.decode_block(bytes.view_of())?
+            if block.series_ids.len() != commit.count.to_u64() || block.series_ids.is_empty() { fail Corrupt {} }
+            let min_ms = block.timestamps[0]
+            let max_ms = block.timestamps[0]
+            let series_matches = matching_series(query.labels, block.series)
+            for i in 0u64..block.series_ids.len() {
+                let ts_ms = block.timestamps[i]
+                if ts_ms < min_ms { min_ms = ts_ms }
+                if ts_ms > max_ms { max_ms = ts_ms }
+                let series_id = block.series_ids[i].to_u64()
+                if ts_ms >= query.start_ms && ts_ms < query.end_ms && series_matches[series_id] {
                     if hits.len() >= 10000u64 { fail TooManyMatches {} }
-                    let hit = Hit { batch_id: commit.batch_id.clone(), position: i.to_u32(), sample }
-                    let insert_at = hits.len()
-                    for j in 0u64..hits.len() {
-                        if hit_before(hit, hits[j]) { insert_at = j; break }
-                    }
-                    hits.insert(insert_at, move hit)?
+                    let sample = marrow.model.Sample { ts_ms, labels: block.series[series_id].clone(), value: block.values[i] }
+                    hits.push(Hit { batch_id: commit.batch_id.clone(), position: i.to_u32(), sample })
                 }
             }
+            if min_ms != commit.min_ms || max_ms != commit.max_ms { fail Corrupt {} }
         }
     }
+    hits.sort_by(hit_order)
     let output = Vec.new<marrow.model.Sample>()
     for hit in hits { output.push(hit.sample.clone()) }
     marrow.model.QueryResult { samples: output }
@@ -408,16 +424,12 @@ pub fn query_logs(
                 let record = records[i].clone()
                 if record.time_ms >= query.start_ms && record.time_ms < query.end_ms && matches_signal_attributes(query.labels, record.resource_attributes, record.scope_attributes, record.attributes) {
                     if hits.len() >= 10000u64 { fail TooManyMatches {} }
-                    let hit = LogHit { batch_id: commit.batch_id.clone(), position: i.to_u32(), record }
-                    let insert_at = hits.len()
-                    for j in 0u64..hits.len() {
-                        if log_hit_before(hit, hits[j]) { insert_at = j; break }
-                    }
-                    hits.insert(insert_at, move hit)?
+                    hits.push(LogHit { batch_id: commit.batch_id.clone(), position: i.to_u32(), record })
                 }
             }
         }
     }
+    hits.sort_by(log_hit_order)
     let output = Vec.new<marrow.model.LogRecord>()
     for hit in hits { output.push(hit.record.clone()) }
     marrow.model.LogQueryResult { records: output }
@@ -449,16 +461,12 @@ pub fn query_traces(
                 let record = records[i].clone()
                 if record.start_ms >= query.start_ms && record.start_ms < query.end_ms && matches_signal_attributes(query.labels, record.resource_attributes, record.scope_attributes, record.attributes) {
                     if hits.len() >= 10000u64 { fail TooManyMatches {} }
-                    let hit = TraceHit { batch_id: commit.batch_id.clone(), position: i.to_u32(), record }
-                    let insert_at = hits.len()
-                    for j in 0u64..hits.len() {
-                        if trace_hit_before(hit, hits[j]) { insert_at = j; break }
-                    }
-                    hits.insert(insert_at, move hit)?
+                    hits.push(TraceHit { batch_id: commit.batch_id.clone(), position: i.to_u32(), record })
                 }
             }
         }
     }
+    hits.sort_by(trace_hit_order)
     let output = Vec.new<marrow.model.SpanRecord>()
     for hit in hits { output.push(hit.record.clone()) }
     marrow.model.TraceQueryResult { records: output }
@@ -611,6 +619,69 @@ test "corrupt existing block prevents commit publication" {
         let requests = http.ClientStubCtrl.requests()
         assert requests.len() == 3u64
         for request in requests { assert request.method != .Put || !request.url.ends_with("/commits/v1/batch-1.json") }
+    }
+}
+
+test "raw and aggregate queries filter labels and scan sorted metric results" {
+    let node7 = Map.new<str, str>()
+    node7.insert("node", "7")
+    let node8 = Map.new<str, str>()
+    node8.insert("node", "8")
+    let batch = marrow.model.Batch {
+        batch_id: "sort-1"
+        metric: "test.gauge"
+        samples: [
+            marrow.model.Sample { ts_ms: 5, labels: node7.clone(), value: 50.0 },
+            marrow.model.Sample { ts_ms: 3, labels: node7.clone(), value: 31.0 },
+            marrow.model.Sample { ts_ms: 1, labels: node8, value: 10.0 },
+            marrow.model.Sample { ts_ms: 3, labels: node7.clone(), value: 32.0 },
+            marrow.model.Sample { ts_ms: 2, labels: node7.clone(), value: 20.0 }
+        ].to_vec()
+    }
+    let raw = std.bytes.of_str(std.json.encode(batch))
+    let request_digest = std.enc.hex_str(std.crypto.sha256(raw.view_of()))
+    let block = marrow.codec.encode(batch)?
+    let block_hash = std.enc.hex_str(std.crypto.sha256(block.view_of()))
+    let key = block_key("review", "sort-1", request_digest)
+    let commit = marrow.model.Commit {
+        version: 1u32
+        batch_id: "sort-1"
+        request_digest
+        metric: "test.gauge"
+        min_ms: 1i64
+        max_ms: 5i64
+        count: 5u32
+        block_key: key.clone()
+        byte_length: block.len()
+        block_sha256: block_hash
+    }
+    let catalog = marrow.catalog.Catalog { prefix: "review", commits: [commit].to_vec() }
+    let cfg = http.ClientStubConfig.empty()
+        .with_route(test_route(.Get, .Exact { path: "/telemetry/$key" }, 200u16, block.clone().into_vec()))
+    provide { http.Client.Stub(move cfg), std.sys.Clock.Fixed } {
+        let raw_result = query_raw(test_config(), catalog, marrow.model.Query {
+            signal: Option.Some("metrics")
+            metric: Option.Some("test.gauge")
+            labels: node7.clone()
+            start_ms: 1i64
+            end_ms: 6i64
+            op: "raw"
+        })?
+        assert raw_result.samples.len() == 4u64
+        assert raw_result.samples[0].ts_ms == 2i64 && raw_result.samples[0].value == 20.0f64
+        assert raw_result.samples[1].ts_ms == 3i64 && raw_result.samples[1].value == 31.0f64
+        assert raw_result.samples[2].ts_ms == 3i64 && raw_result.samples[2].value == 32.0f64
+        assert raw_result.samples[3].ts_ms == 5i64 && raw_result.samples[3].value == 50.0f64
+        let aggregate = query_aggregate(test_config(), catalog, marrow.model.Query {
+            signal: Option.Some("metrics")
+            metric: Option.Some("test.gauge")
+            labels: node7
+            start_ms: 2i64
+            end_ms: 4i64
+            op: "sum"
+        })?
+        assert aggregate.count == 3u64 && aggregate.value == Option.Some(83.0f64)
+        assert http.ClientStubCtrl.request_count() == 2u64
     }
 }
 
