@@ -4,9 +4,9 @@ Marrow v0.1 is a single-process S3-backed telemetry store. It accepts OTLP/HTTP 
 
 ## Status
 
-Pinned to Blood 0.0.27. The service recovers three signal catalogs at startup and gates traffic on readiness. Metrics use MRW1 blocks; logs and spans use separate versioned typed blocks, preserving each OTLP record/span protobuf payload in hex for raw readback. All signals use the same immutable block + commit durability path and automatic bucket-root prefixes: `metrics/`, `logs/`, and `traces/`. No local telemetry state.
+Pinned to Blood 0.0.27. The service recovers three signal catalogs at startup and gates traffic on readiness. OTLP gauge points with the same name are grouped into bounded 10,000-sample durable writes; requests containing sums, histograms, exponential histograms, or summaries return 400 without acknowledgment instead of silently dropping those points. Metrics use MRW1 blocks; logs and spans use separate versioned typed blocks, preserving each OTLP record/span protobuf payload in hex for raw readback. All signals use the same immutable block + commit durability path and automatic bucket-root prefixes: `metrics/`, `logs/`, and `traces/`. No local telemetry state.
 
-HTTP surface: `GET /ready`; JSON `POST /v1/write` and shared JSON `POST /v1/query`; OTLP/HTTP protobuf `POST /v1/metrics`, `/v1/logs`, and `/v1/traces`. Metric queries support raw, min, max, sum, avg, and count; logs/traces support bounded raw readback by time and stringified attributes. Request bodies are capped at 8 MiB. Full failure-injection matrix, broad OTLP field filtering, and general S3/TLS support remain deferred. This is an evaluation prototype, not production-ready. SigV4 uses Blood `std.crypto` SHA-256/HMAC, which is unaudited; use only with synthetic data in trusted lab.
+HTTP surface: `GET /ready`, `GET /debug/timing` (cumulative S3 write-stage nanoseconds, stored samples, and rejected 429 count); JSON `POST /v1/write` and shared JSON `POST /v1/query`; OTLP/HTTP protobuf `POST /v1/metrics`, `/v1/logs`, and `/v1/traces`. Metric queries support raw, min, max, sum, avg, and count; logs/traces support bounded raw readback by time and stringified attributes. Request bodies are capped at 8 MiB. Full failure-injection matrix, broad OTLP field filtering, and general S3/TLS support remain deferred. This is an evaluation prototype, not production-ready. SigV4 uses Blood `std.crypto` SHA-256/HMAC, which is unaudited; use only with synthetic data in trusted lab.
 
 ## Local MinIO run
 
@@ -68,6 +68,10 @@ docker compose --profile telemetry down
 ```
 
 Queries return generated metrics, log records, and spans read from Silo after commit. Log and span responses include parsed time/attributes plus the complete per-record OTLP protobuf payload as hex. Use `--metrics 100` for more points. OTLP gRPC, metric sums, histograms, and exponential histograms remain unsupported. The test services stay on Compose’s private network; credentials are fixed test-only values. Keep S3 ports off untrusted networks.
+
+## Benchmark
+
+Run `./benchmark.sh [points-per-run] [measured-runs] [batch-size]`. Script separates Marrow's S3 stage timings from CPU/RSS, checks generator errors and Marrow-side 429s, and verifies stored sample rows on both Marrow and VictoriaMetrics before accepting throughput rows. VictoriaMetrics 429 count comes from visible telemetrygen log entries; keep this distinction in comparisons. Artifacts land under `.benchmark/<run-id>/`.
 
 ## Development
 

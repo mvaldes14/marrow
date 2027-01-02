@@ -5,6 +5,9 @@ pub struct MetricBatch {
     pub samples: Vec<marrow.model.Sample>
 }
 
+@derive(Copy)
+pub struct UnsupportedMetricType {}
+
 pub fn key_value(mut r: proto.Reader, data: [u8]) -> Option<(str, str)> fails { proto.Error } {
     let key = ""
     let value = ""
@@ -77,7 +80,7 @@ fn gauge(mut r: proto.Reader, data: [u8], labels: Map<str, str>) -> Vec<marrow.m
     samples
 }
 
-fn metric(mut r: proto.Reader, data: [u8], labels: Map<str, str>) -> Option<MetricBatch> fails { proto.Error } {
+fn metric(mut r: proto.Reader, data: [u8], labels: Map<str, str>) -> Option<MetricBatch> fails { proto.Error, UnsupportedMetricType } {
     let name = ""
     let samples = Vec.new<marrow.model.Sample>()
     while r.next(data)? is .Some(field) {
@@ -87,6 +90,10 @@ fn metric(mut r: proto.Reader, data: [u8], labels: Map<str, str>) -> Option<Metr
                 let gauge_reader = r.child(data, field)?
                 samples = gauge(mut gauge_reader, data, labels)?
             },
+            7u32 if field.wire() is .LengthDelimited => fail UnsupportedMetricType {},
+            9u32 if field.wire() is .LengthDelimited => fail UnsupportedMetricType {},
+            10u32 if field.wire() is .LengthDelimited => fail UnsupportedMetricType {},
+            11u32 if field.wire() is .LengthDelimited => fail UnsupportedMetricType {},
             _ => (),
         }
     }
@@ -94,7 +101,7 @@ fn metric(mut r: proto.Reader, data: [u8], labels: Map<str, str>) -> Option<Metr
     Option.Some(MetricBatch { name, samples })
 }
 
-fn scope_metrics(mut r: proto.Reader, data: [u8], labels: Map<str, str>, mut out: Vec<MetricBatch>) fails { proto.Error } {
+fn scope_metrics(mut r: proto.Reader, data: [u8], labels: Map<str, str>, mut out: Vec<MetricBatch>) fails { proto.Error, UnsupportedMetricType } {
     while r.next(data)? is .Some(field) {
         if field.number() == 2u32 && field.wire() is .LengthDelimited {
             let metric_reader = r.child(data, field)?
@@ -104,7 +111,7 @@ fn scope_metrics(mut r: proto.Reader, data: [u8], labels: Map<str, str>, mut out
     }
 }
 
-fn resource_metrics(mut r: proto.Reader, data: [u8], mut out: Vec<MetricBatch>) fails { proto.Error } {
+fn resource_metrics(mut r: proto.Reader, data: [u8], mut out: Vec<MetricBatch>) fails { proto.Error, UnsupportedMetricType } {
     let resource_labels = Map.new<str, str>()
     let scope_payloads = Vec.new<Vec<u8>>()
     while r.next(data)? is .Some(field) {
@@ -123,7 +130,7 @@ fn resource_metrics(mut r: proto.Reader, data: [u8], mut out: Vec<MetricBatch>) 
     }
 }
 
-pub fn decode_request(data: [u8]) -> Vec<MetricBatch> fails { proto.Error } {
+pub fn decode_request(data: [u8]) -> Vec<MetricBatch> fails { proto.Error, UnsupportedMetricType } {
     let out = Vec.new<MetricBatch>()
     let opts = proto.Options {
         max_message_bytes: 8_388_608u64
@@ -140,4 +147,16 @@ pub fn decode_request(data: [u8]) -> Vec<MetricBatch> fails { proto.Error } {
         }
     }
     out
+}
+
+test "unsupported OTLP metric types are rejected instead of silently dropped" {
+    let raw = [10u8, 11u8, 18u8, 9u8, 18u8, 7u8, 10u8, 3u8, 115u8, 117u8, 109u8, 58u8, 0u8].to_vec()
+    let rejected = try {
+        marrow.otlp.decode_request(raw.view_of())?
+        false
+    } catch {
+        marrow.otlp.UnsupportedMetricType { .. } => true,
+        proto.Error { .. } => false,
+    }
+    assert rejected
 }

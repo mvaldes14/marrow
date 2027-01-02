@@ -66,6 +66,7 @@ pub fn main() -> u8 needs { std.sys.Host } fails {
         let bucket = storage[5..].clone()
         if bucket.is_empty() || bucket.contains("/") { fail marrow.engine.InvalidBatch {} }
         let config = make_config(args[6], bucket)?
+        std.sys.Stdio.write_out("starting Marrow listener on ${listen}; bucket=${bucket}; endpoint=${args[6]}\n")?
         serve_http(config, "metrics", port_raw.to_u16(), listen_prefix == "0.0.0.0:")?
         return 0u8
     }
