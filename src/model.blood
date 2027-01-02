@@ -107,6 +107,23 @@ pub struct AggregateResult {
     pub value: Option<f64>
 }
 
+@derive(std.Json)
+pub struct WriteTimingResult {
+    pub write_count: u64
+    pub created_writes: u64
+    pub replayed_writes: u64
+    pub metric_request_count: u64
+    pub metric_batch_count: u64
+    pub metric_sample_count: u64
+    pub stored_sample_count: u64
+    pub rejected_429_count: u64
+    pub preflight_get_ns: i64
+    pub block_get_ns: i64
+    pub block_put_ns: i64
+    pub commit_get_ns: i64
+    pub commit_put_ns: i64
+}
+
 @derive(Copy, std.Json)
 pub struct ReadyResult {
     pub ready: bool

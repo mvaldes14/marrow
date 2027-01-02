@@ -1,5 +1,33 @@
 namespace marrow.api
 
+test "OTLP metric batches group points by name within bounded writes" {
+    let gen_a = marrow.model.Sample { ts_ms: 1, labels: Map.new<str, str>(), value: 1.0 }
+    let gen_b = marrow.model.Sample { ts_ms: 2, labels: Map.new<str, str>(), value: 2.0 }
+    let cpu = marrow.model.Sample { ts_ms: 3, labels: Map.new<str, str>(), value: 3.0 }
+    let metrics = [
+        marrow.otlp.MetricBatch { name: "gen", samples: [gen_a].to_vec() },
+        marrow.otlp.MetricBatch { name: "cpu", samples: [cpu].to_vec() },
+        marrow.otlp.MetricBatch { name: "gen", samples: [gen_b].to_vec() },
+    ].to_vec()
+    let grouped = group_metric_samples(metrics)
+    assert grouped.len() == 2u64
+    assert grouped[0].name == "gen"
+    assert grouped[0].samples.len() == 2u64
+    assert grouped[0].samples[0].ts_ms == 1
+    assert grouped[0].samples[1].ts_ms == 2
+    assert grouped[1].name == "cpu"
+    assert grouped[1].samples.len() == 1u64
+
+    let many = Vec.new<marrow.model.Sample>()
+    for i in 0u64..10001u64 {
+        many.push(marrow.model.Sample { ts_ms: i.to_i64(), labels: Map.new<str, str>(), value: i.to_f64() })
+    }
+    let bounded = group_metric_samples([marrow.otlp.MetricBatch { name: "many", samples: many }].to_vec())
+    assert bounded.len() == 2u64
+    assert bounded[0].samples.len() == 10000u64
+    assert bounded[1].samples.len() == 1u64
+}
+
 test "HTTP API gates traffic on recovery and maps request errors" {
     let config = marrow.s3.Config {
         endpoint: "http://minio.local:9000"
@@ -51,6 +79,13 @@ test "HTTP API gates traffic on recovery and maps request errors" {
             "{\"metric\":\"\",\"labels\":{},\"start_ms\":0,\"end_ms\":1,\"op\":\"sum\"}",
         )
         assert invalid_query.status == 400u16
+
+        std.sync.Shared.with_mutex<RuntimeState, ()>(state, |mut _runtime: RuntimeState| {
+            let busy = http.call(http.Method.Post, "/v1/metrics", "Content-Type: application/x-protobuf", "")
+            assert busy.status == 429u16
+        })
+        let timing = http.call(http.Method.Get, "/debug/timing")
+        assert timing.status == 200u16
     }
     std.sync.Shared.release_mutex(move state)
 }

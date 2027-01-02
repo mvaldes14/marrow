@@ -12,6 +12,7 @@ pub struct RuntimeState {
     traces_prefix: str
     ready: bool
     integrity_failed: bool
+    write_timing: marrow.model.WriteTimingResult
 }
 
 pub fn new_state(move config: marrow.s3.Config, move prefix: str) -> std.sync.Shared<std.sync.Mutex<RuntimeState>> {
@@ -25,7 +26,31 @@ pub fn new_state(move config: marrow.s3.Config, move prefix: str) -> std.sync.Sh
         traces_prefix: "traces"
         ready: false
         integrity_failed: false
+        write_timing: marrow.model.WriteTimingResult { write_count: 0u64, created_writes: 0u64, replayed_writes: 0u64, metric_request_count: 0u64, metric_batch_count: 0u64, metric_sample_count: 0u64, stored_sample_count: 0u64, rejected_429_count: 0u64, preflight_get_ns: 0i64, block_get_ns: 0i64, block_put_ns: 0i64, commit_get_ns: 0i64, commit_put_ns: 0i64 }
     })
+}
+
+fn record_write_timing(mut runtime: RuntimeState, timing: marrow.engine.WriteTiming, created: bool, stored_samples: u64) -> () {
+    runtime.write_timing.write_count += 1u64
+    if created {
+        runtime.write_timing.created_writes += 1u64
+        runtime.write_timing.stored_sample_count += stored_samples
+    } else { runtime.write_timing.replayed_writes += 1u64 }
+    runtime.write_timing.preflight_get_ns += timing.preflight_get_ns
+    runtime.write_timing.block_get_ns += timing.block_get_ns
+    runtime.write_timing.block_put_ns += timing.block_put_ns
+    runtime.write_timing.commit_get_ns += timing.commit_get_ns
+    runtime.write_timing.commit_put_ns += timing.commit_put_ns
+}
+
+fn handle_timing(state: view std.sync.Shared<std.sync.Mutex<RuntimeState>>, rejected_429: view std.sync.Shared<std.sync.Mutex<u64>>) -> http.Response {
+    let timing = std.sync.Shared.try_with_mutex<RuntimeState, Option<marrow.model.WriteTimingResult>>(state, |mut runtime: RuntimeState| -> Option<marrow.model.WriteTimingResult> {
+        Option.Some(runtime.write_timing.clone())
+    }) ?? Option.None
+    let Some(timing_value) = timing else { return http.Response.status(429u16) }
+    let timing = timing_value
+    timing.rejected_429_count = std.sync.Shared.with_mutex<u64, u64>(rejected_429, |mut count: u64| -> u64 { count })
+    http.Response.json(200u16, timing)
 }
 
 fn recover_catalog(config: marrow.s3.Config, prefix: str) -> Option<marrow.catalog.Catalog> needs { http.Client, std.sys.Clock } {
@@ -64,6 +89,7 @@ pub fn recover_if_unready(state: view std.sync.Shared<std.sync.Mutex<RuntimeStat
 }
 
 pub layer App(state: std.sync.Shared<std.sync.Mutex<RuntimeState>>): http.App needs { http.Client, std.sys.Clock } {
+    let rejected_429: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex(0u64)
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add_endpoint(http.Endpoint.with_max_body(http.post_route("/v1/write"), MAX_BODY_BYTES), 1u32)?
         b.add_endpoint(http.Endpoint.with_max_body(http.post_route("/v1/query"), MAX_BODY_BYTES), 2u32)?
@@ -71,19 +97,25 @@ pub layer App(state: std.sync.Shared<std.sync.Mutex<RuntimeState>>): http.App ne
         b.add_endpoint(http.Endpoint.with_max_body(http.post_route("/v1/logs"), MAX_BODY_BYTES), 5u32)?
         b.add_endpoint(http.Endpoint.with_max_body(http.post_route("/v1/traces"), MAX_BODY_BYTES), 6u32)?
         b.add_endpoint(http.get_route("/ready"), 3u32)?
+        b.add_endpoint(http.get_route("/debug/timing"), 7u32)?
     }
 
     fn handle(mut req: http.Request) -> http.Response {
         if http.unmatched_response(req) is .Some(response) { return response }
-        match req.route_id {
+        let response = match req.route_id {
             1u32 => handle_write(state, req)
             2u32 => handle_query(state, req)
             3u32 => handle_ready(state)
             4u32 => handle_metrics(state, req)
             5u32 => handle_logs(state, req)
             6u32 => handle_traces(state, req)
+            7u32 => handle_timing(state, rejected_429)
             _ => http.Response.status(404u16),
         }
+        if response.status == 429u16 {
+            std.sync.Shared.with_mutex<u64, ()>(rejected_429, |mut count: u64| -> () { count += 1u64 })
+        }
+        response
     }
 }
 
@@ -184,6 +216,7 @@ fn handle_write(state: view std.sync.Shared<std.sync.Mutex<RuntimeState>>, req: 
                 return error(503u16, "storage_unavailable", "object storage request failed")
             },
         }
+        record_write_timing(mut runtime, outcome.timing, outcome.created, outcome.result.count.to_u64())
         let catalog_option = std.Option.take(mut runtime.catalog)
         let Some(catalog) = catalog_option else {
             unavailable(mut runtime)
@@ -302,6 +335,31 @@ fn handle_query(state: view std.sync.Shared<std.sync.Mutex<RuntimeState>>, req: 
     response ?? error(429u16, "busy", "another request is active")
 }
 
+const MAX_OTLP_WRITE_SAMPLES: u64 = 10000u64
+
+fn group_metric_samples(metrics: Vec<marrow.otlp.MetricBatch>) -> Vec<marrow.otlp.MetricBatch> {
+    let grouped = Vec.new<marrow.otlp.MetricBatch>()
+    let current_by_name = Map.new<str, u64>()
+    for source in metrics {
+        let metric_name = source.name.clone()
+        let current_index = current_by_name.lookup(metric_name.clone())
+        for sample in source.samples {
+            let index = if current_index is .Some(found) && grouped[found].samples.len() < MAX_OTLP_WRITE_SAMPLES {
+                found
+            } else {
+                let samples = Vec.new<marrow.model.Sample>()
+                let next_index = grouped.len()
+                grouped.push(marrow.otlp.MetricBatch { name: metric_name.clone(), samples })
+                current_by_name.insert(metric_name.clone(), next_index)
+                current_index = Option.Some(next_index)
+                next_index
+            }
+            grouped[index].samples.push(sample.clone())
+        }
+    }
+    grouped
+}
+
 fn handle_metrics(state: view std.sync.Shared<std.sync.Mutex<RuntimeState>>, req: http.Request) -> http.Response needs { http.Client, std.sys.Clock } {
     let response = std.sync.Shared.try_with_mutex<RuntimeState, http.Response>(state, |mut runtime: RuntimeState| -> http.Response {
         if !runtime.ready || runtime.catalog is .None {
@@ -314,11 +372,16 @@ fn handle_metrics(state: view std.sync.Shared<std.sync.Mutex<RuntimeState>>, req
             Option.Some(marrow.otlp.decode_request(raw)?)
         } catch {
             proto.Error { at, fault: _ } => return http.Response.text(400u16, "invalid OTLP protobuf at byte ${at}"),
+            marrow.otlp.UnsupportedMetricType { .. } => return error(400u16, "unsupported_metric_type", "only OTLP gauge metrics are supported; request not stored"),
         }
         let Some(metrics) = decoded else { return http.Response.text(400u16, "no supported gauge points") }
+        runtime.write_timing.metric_request_count += 1u64
+        runtime.write_timing.metric_batch_count += metrics.len()
+        for metric_index in 0u64..metrics.len() { runtime.write_timing.metric_sample_count += metrics[metric_index].samples.len() }
+        let grouped_metrics = group_metric_samples(metrics)
         let digest = std.enc.hex_str(std.crypto.sha256(raw))
-        for i in 0u64..metrics.len() {
-            let source = metrics[i]
+        for i in 0u64..grouped_metrics.len() {
+            let source = grouped_metrics[i]
             let batch = marrow.model.Batch {
                 batch_id: "otlp-${digest[0..40]}-$i"
                 metric: source.name.clone()
@@ -339,6 +402,7 @@ fn handle_metrics(state: view std.sync.Shared<std.sync.Mutex<RuntimeState>>, req
                     return error(503u16, "storage_unavailable", "object storage request failed")
                 },
             }
+            record_write_timing(mut runtime, outcome.timing, outcome.created, outcome.result.count.to_u64())
             let catalog_option = std.Option.take(mut runtime.catalog)
             let Some(catalog) = catalog_option else {
                 unavailable(mut runtime)
@@ -388,6 +452,7 @@ fn handle_logs(state: view std.sync.Shared<std.sync.Mutex<RuntimeState>>, req: h
                 return error(503u16, "storage_unavailable", "object storage request failed")
             },
         }
+        record_write_timing(mut runtime, outcome.timing, outcome.created, 0u64)
         let catalog_option = std.Option.take(mut runtime.logs_catalog)
         let Some(catalog) = catalog_option else {
             unavailable(mut runtime)
@@ -436,6 +501,7 @@ fn handle_traces(state: view std.sync.Shared<std.sync.Mutex<RuntimeState>>, req:
                 return error(503u16, "storage_unavailable", "object storage request failed")
             },
         }
+        record_write_timing(mut runtime, outcome.timing, outcome.created, 0u64)
         let catalog_option = std.Option.take(mut runtime.traces_catalog)
         let Some(catalog) = catalog_option else {
             unavailable(mut runtime)

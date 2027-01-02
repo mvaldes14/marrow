@@ -1,6 +1,7 @@
 # Blood build output
 .build/
 build/
+.benchmark/
 
 # Local environment
 .env
