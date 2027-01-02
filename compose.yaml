@@ -38,9 +38,7 @@ services:
       MARROW_ENDPOINT: http://minio:9000
       MARROW_BIN: /usr/local/bin/marrow
     entrypoint: ["/bin/sh", "-ec"]
-    command: >-
-      /opt/marrow/scripts/minio-roundtrip.sh
-      && /opt/marrow/scripts/http-minio-smoke.sh
+    command: ["/opt/marrow/scripts/minio-roundtrip.sh && /opt/marrow/scripts/http-minio-smoke.sh"]
 
   marrow-otlp:
     build: .
