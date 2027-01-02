@@ -90,6 +90,77 @@ test "HTTP API gates traffic on recovery and maps request errors" {
     std.sync.Shared.release_mutex(move state)
 }
 
+test "write completions merge into live catalog after unlocked I/O" {
+    let config = marrow.s3.Config {
+        endpoint: "http://minio.local:9000"
+        bucket: "telemetry"
+        aws_region: "us-east-1"
+        access_key: "test"
+        secret_key: "test"
+    }
+    let state = new_state(config, "review")
+    std.sync.Shared.with_mutex<RuntimeState, ()>(state, |mut runtime: RuntimeState| {
+        runtime.catalog = Option.Some(marrow.catalog.Catalog { prefix: "review", commits: Vec.new<marrow.model.Commit>() })
+        runtime.logs_catalog = Option.Some(marrow.catalog.Catalog { prefix: "logs", commits: Vec.new<marrow.model.Commit>() })
+        runtime.traces_catalog = Option.Some(marrow.catalog.Catalog { prefix: "traces", commits: Vec.new<marrow.model.Commit>() })
+        runtime.ready = true
+    })
+    let first = marrow.model.Commit { version: 1u32, batch_id: "first", request_digest: "a", metric: "cpu", min_ms: 1, max_ms: 1, count: 1u32, block_key: "review/first.bin", byte_length: 1u64, block_sha256: "a" }
+    let second = marrow.model.Commit { version: 1u32, batch_id: "second", request_digest: "b", metric: "cpu", min_ms: 2, max_ms: 2, count: 1u32, block_key: "review/second.bin", byte_length: 1u64, block_sha256: "b" }
+    let timing = marrow.engine.WriteTiming { preflight_get_ns: 1i64, block_get_ns: 0i64, block_put_ns: 2i64, commit_get_ns: 0i64, commit_put_ns: 3i64 }
+    let first_outcome = marrow.engine.WriteOutcome { result: marrow.model.WriteResult { batch_id: "first", count: 1u32 }, commit: first, created: true, timing }
+    let second_outcome = marrow.engine.WriteOutcome { result: marrow.model.WriteResult { batch_id: "second", count: 1u32 }, commit: second, created: true, timing }
+    assert install_commit(state, "metrics", first_outcome, 1u64) is .Some(_)
+    let snapshot = query_snapshot(state, "metrics")
+    assert install_commit(state, "metrics", second_outcome, 1u64) is .Some(_)
+    let snapshot_count = match snapshot {
+        .Some(value) => match value.catalog { .Some(catalog) => marrow.catalog.count(catalog), .None => 0u64 },
+        .None => 0u64,
+    }
+    let live = query_snapshot(state, "metrics")
+    let live_count = match live {
+        .Some(value) => match value.catalog { .Some(catalog) => marrow.catalog.count(catalog), .None => 0u64 },
+        .None => 0u64,
+    }
+    assert snapshot_count == 1u64
+    assert live_count == 2u64
+    std.sync.Shared.release_mutex(move state)
+}
+
+test "catalog recovery waits for in-flight durable writes" {
+    let config = marrow.s3.Config {
+        endpoint: "http://minio.local:9000"
+        bucket: "telemetry"
+        aws_region: "us-east-1"
+        access_key: "test"
+        secret_key: "test"
+    }
+    let state = new_state(config, "review")
+    std.sync.Shared.with_mutex<RuntimeState, ()>(state, |mut runtime: RuntimeState| {
+        runtime.catalog = Option.Some(marrow.catalog.Catalog { prefix: "review", commits: Vec.new<marrow.model.Commit>() })
+        runtime.logs_catalog = Option.Some(marrow.catalog.Catalog { prefix: "logs", commits: Vec.new<marrow.model.Commit>() })
+        runtime.traces_catalog = Option.Some(marrow.catalog.Catalog { prefix: "traces", commits: Vec.new<marrow.model.Commit>() })
+        runtime.ready = true
+    })
+    let claim = store_snapshot(state, "metrics")
+    let claimed = match claim { .Some(value) => value.write_claimed, .None => false }
+    assert claimed
+    mark_unavailable(state)
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Test } {
+        assert !recover_if_unready(state)
+    }
+    std.sync.Shared.with_mutex<RuntimeState, ()>(state, |mut runtime: RuntimeState| {
+        assert runtime.inflight_writes == 1u64
+        assert !runtime.recovery_in_progress
+        assert !runtime.ready
+    })
+    finish_write(state, claimed)
+    std.sync.Shared.with_mutex<RuntimeState, ()>(state, |mut runtime: RuntimeState| {
+        assert runtime.inflight_writes == 0u64
+    })
+    std.sync.Shared.release_mutex(move state)
+}
+
 test "known block corruption clears readiness until restart" {
     let digest = "0000000000000000000000000000000000000000000000000000000000000000"
     let expected = std.bytes.of_str("good")

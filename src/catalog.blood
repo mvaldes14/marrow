@@ -13,6 +13,10 @@ pub fn prefix(catalog: Catalog) -> str {
     catalog.prefix.clone()
 }
 
+pub fn clone(catalog: Catalog) -> Catalog {
+    Catalog { prefix: catalog.prefix.clone(), commits: catalog.commits.clone() }
+}
+
 fn has_batch_id(commits: Vec<marrow.model.Commit>, batch_id: str) -> bool {
     for current in commits {
         if current.batch_id == batch_id { return true }

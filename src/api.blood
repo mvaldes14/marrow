@@ -12,7 +12,62 @@ pub struct RuntimeState {
     traces_prefix: str
     ready: bool
     integrity_failed: bool
+    recovery_in_progress: bool
+    inflight_writes: u64
+    epoch: u64
     write_timing: marrow.model.WriteTimingResult
+}
+
+struct StoreSnapshot {
+    config: marrow.s3.Config
+    prefix: str
+    available: bool
+    ready: bool
+    write_claimed: bool
+}
+
+struct QuerySnapshot {
+    config: marrow.s3.Config
+    catalog: Option<marrow.catalog.Catalog>
+    ready: bool
+}
+
+struct RecoverySnapshot {
+    config: marrow.s3.Config
+    prefix: str
+    logs_prefix: str
+    traces_prefix: str
+    epoch: u64
+    ready: bool
+    claimed: bool
+}
+
+fn copy_config(config: view marrow.s3.Config) -> marrow.s3.Config {
+    marrow.s3.Config {
+        endpoint: config.endpoint.clone()
+        bucket: config.bucket.clone()
+        aws_region: config.aws_region.clone()
+        access_key: config.access_key.clone()
+        secret_key: config.secret_key.clone()
+    }
+}
+
+fn store_snapshot(state: view std.sync.Shared<std.sync.Mutex<RuntimeState>>, signal: str) -> Option<StoreSnapshot> {
+    std.sync.Shared.try_with_mutex<RuntimeState, Option<StoreSnapshot>>(state, |mut runtime: RuntimeState| -> Option<StoreSnapshot> {
+        let prefix = if signal == "logs" { runtime.logs_prefix.clone() } else if signal == "traces" { runtime.traces_prefix.clone() } else { runtime.prefix.clone() }
+        let available = if signal == "logs" { runtime.logs_catalog is .Some } else if signal == "traces" { runtime.traces_catalog is .Some } else { runtime.catalog is .Some }
+        let write_claimed = runtime.ready && available
+        if write_claimed { runtime.inflight_writes += 1u64 }
+        Option.Some(StoreSnapshot { config: copy_config(runtime.config), prefix, available, ready: runtime.ready, write_claimed })
+    }) ?? Option.None
+}
+
+fn query_snapshot(state: view std.sync.Shared<std.sync.Mutex<RuntimeState>>, signal: str) -> Option<QuerySnapshot> {
+    std.sync.Shared.try_with_mutex<RuntimeState, Option<QuerySnapshot>>(state, |mut runtime: RuntimeState| -> Option<QuerySnapshot> {
+        let catalog = if signal == "logs" { runtime.logs_catalog } else if signal == "traces" { runtime.traces_catalog } else { runtime.catalog }
+        let copied: Option<marrow.catalog.Catalog> = match catalog { .Some(value) => Option.Some(marrow.catalog.clone(value)), .None => Option.None }
+        Option.Some(QuerySnapshot { config: copy_config(runtime.config), catalog: copied, ready: runtime.ready })
+    }) ?? Option.None
 }
 
 pub fn new_state(move config: marrow.s3.Config, move prefix: str) -> std.sync.Shared<std.sync.Mutex<RuntimeState>> {
@@ -26,6 +81,9 @@ pub fn new_state(move config: marrow.s3.Config, move prefix: str) -> std.sync.Sh
         traces_prefix: "traces"
         ready: false
         integrity_failed: false
+        recovery_in_progress: false
+        inflight_writes: 0u64
+        epoch: 0u64
         write_timing: marrow.model.WriteTimingResult { write_count: 0u64, created_writes: 0u64, replayed_writes: 0u64, metric_request_count: 0u64, metric_batch_count: 0u64, metric_sample_count: 0u64, stored_sample_count: 0u64, rejected_429_count: 0u64, preflight_get_ns: 0i64, block_get_ns: 0i64, block_put_ns: 0i64, commit_get_ns: 0i64, commit_put_ns: 0i64 }
     })
 }
@@ -41,6 +99,21 @@ fn record_write_timing(mut runtime: RuntimeState, timing: marrow.engine.WriteTim
     runtime.write_timing.block_put_ns += timing.block_put_ns
     runtime.write_timing.commit_get_ns += timing.commit_get_ns
     runtime.write_timing.commit_put_ns += timing.commit_put_ns
+}
+
+fn mark_unavailable(state: view std.sync.Shared<std.sync.Mutex<RuntimeState>>) -> () {
+    std.sync.Shared.with_mutex<RuntimeState, ()>(state, |mut runtime: RuntimeState| -> () { unavailable(mut runtime) })
+}
+
+fn finish_write(state: view std.sync.Shared<std.sync.Mutex<RuntimeState>>, claimed: bool) -> () {
+    if !claimed { return }
+    std.sync.Shared.with_mutex<RuntimeState, ()>(state, |mut runtime: RuntimeState| -> () {
+        if runtime.inflight_writes > 0u64 { runtime.inflight_writes -= 1u64 }
+    })
+}
+
+fn mark_corrupt(state: view std.sync.Shared<std.sync.Mutex<RuntimeState>>) -> () {
+    std.sync.Shared.with_mutex<RuntimeState, ()>(state, |mut runtime: RuntimeState| -> () { corrupt_data(mut runtime) })
 }
 
 fn handle_timing(state: view std.sync.Shared<std.sync.Mutex<RuntimeState>>, rejected_429: view std.sync.Shared<std.sync.Mutex<u64>>) -> http.Response {
@@ -66,17 +139,32 @@ fn recover_catalog(config: marrow.s3.Config, prefix: str) -> Option<marrow.catal
 }
 
 pub fn recover_if_unready(state: view std.sync.Shared<std.sync.Mutex<RuntimeState>>) -> bool needs { http.Client, std.sys.Clock } {
-    std.sync.Shared.try_with_mutex<RuntimeState, bool>(state, |mut runtime: RuntimeState| -> bool {
-        if runtime.ready { return true }
-        if runtime.integrity_failed { return false }
-        let recovered_metrics = recover_catalog(runtime.config, runtime.prefix)
-        let recovered_logs = recover_catalog(runtime.config, runtime.logs_prefix)
-        let recovered_traces = recover_catalog(runtime.config, runtime.traces_prefix)
+    let claim = std.sync.Shared.try_with_mutex<RuntimeState, Option<RecoverySnapshot>>(state, |mut runtime: RuntimeState| -> Option<RecoverySnapshot> {
+        if runtime.ready {
+            return Option.Some(RecoverySnapshot { config: copy_config(runtime.config), prefix: runtime.prefix.clone(), logs_prefix: runtime.logs_prefix.clone(), traces_prefix: runtime.traces_prefix.clone(), epoch: runtime.epoch, ready: true, claimed: false })
+        }
+        if runtime.integrity_failed || runtime.recovery_in_progress || runtime.inflight_writes > 0u64 {
+            return Option.Some(RecoverySnapshot { config: copy_config(runtime.config), prefix: runtime.prefix.clone(), logs_prefix: runtime.logs_prefix.clone(), traces_prefix: runtime.traces_prefix.clone(), epoch: runtime.epoch, ready: false, claimed: false })
+        }
+        runtime.recovery_in_progress = true
+        Option.Some(RecoverySnapshot { config: copy_config(runtime.config), prefix: runtime.prefix.clone(), logs_prefix: runtime.logs_prefix.clone(), traces_prefix: runtime.traces_prefix.clone(), epoch: runtime.epoch, ready: false, claimed: true })
+    }) ?? Option.None
+    let Some(snapshot) = claim else { return false }
+    if snapshot.ready { return true }
+    if !snapshot.claimed { return false }
+
+    let recovered_metrics = recover_catalog(copy_config(snapshot.config), snapshot.prefix)
+    let recovered_logs = recover_catalog(copy_config(snapshot.config), snapshot.logs_prefix)
+    let recovered_traces = recover_catalog(copy_config(snapshot.config), snapshot.traces_prefix)
+    std.sync.Shared.with_mutex<RuntimeState, bool>(state, |mut runtime: RuntimeState| -> bool {
+        if runtime.epoch != snapshot.epoch || !runtime.recovery_in_progress { return runtime.ready }
+        runtime.recovery_in_progress = false
         if recovered_metrics is .Some(metrics) && recovered_logs is .Some(logs) && recovered_traces is .Some(traces) {
             runtime.catalog = Option.Some(metrics)
             runtime.logs_catalog = Option.Some(logs)
             runtime.traces_catalog = Option.Some(traces)
             runtime.ready = true
+            runtime.epoch += 1u64
             true
         } else {
             runtime.catalog = Option.None
@@ -85,7 +173,7 @@ pub fn recover_if_unready(state: view std.sync.Shared<std.sync.Mutex<RuntimeStat
             runtime.ready = false
             false
         }
-    }) ?? false
+    })
 }
 
 pub layer App(state: std.sync.Shared<std.sync.Mutex<RuntimeState>>): http.App needs { http.Client, std.sys.Clock } {
@@ -158,6 +246,8 @@ fn unavailable(mut runtime: RuntimeState) {
     runtime.catalog = Option.None
     runtime.logs_catalog = Option.None
     runtime.traces_catalog = Option.None
+    runtime.recovery_in_progress = false
+    runtime.epoch += 1u64
 }
 
 fn corrupt_data(mut runtime: RuntimeState) {
@@ -166,6 +256,40 @@ fn corrupt_data(mut runtime: RuntimeState) {
     runtime.logs_catalog = Option.None
     runtime.traces_catalog = Option.None
     runtime.integrity_failed = true
+    runtime.recovery_in_progress = false
+    runtime.epoch += 1u64
+}
+
+struct InstalledWrite {
+    result: marrow.model.WriteResult
+    status: u16
+}
+
+fn install_commit(state: view std.sync.Shared<std.sync.Mutex<RuntimeState>>, signal: str, move outcome: marrow.engine.WriteOutcome, stored_samples: u64) -> Option<InstalledWrite> {
+    std.sync.Shared.with_mutex<RuntimeState, Option<InstalledWrite>>(state, |mut runtime: RuntimeState| -> Option<InstalledWrite> {
+        record_write_timing(mut runtime, outcome.timing, outcome.created, stored_samples)
+        if !runtime.ready { return Option.None }
+        let catalog_option = if signal == "logs" { std.Option.take(mut runtime.logs_catalog) }
+            else if signal == "traces" { std.Option.take(mut runtime.traces_catalog) }
+            else { std.Option.take(mut runtime.catalog) }
+        let Some(catalog) = catalog_option else {
+            unavailable(mut runtime)
+            return Option.None
+        }
+        let installed = marrow.catalog.install(move catalog, move outcome.commit)
+        if signal == "logs" { runtime.logs_catalog = Option.Some(installed) }
+        else if signal == "traces" { runtime.traces_catalog = Option.Some(installed) }
+        else { runtime.catalog = Option.Some(installed) }
+        Option.Some(InstalledWrite { result: outcome.result, status: if outcome.created { 201u16 } else { 200u16 } })
+    })
+}
+
+fn record_metric_request(state: view std.sync.Shared<std.sync.Mutex<RuntimeState>>, batch_count: u64, sample_count: u64) -> () {
+    std.sync.Shared.with_mutex<RuntimeState, ()>(state, |mut runtime: RuntimeState| -> () {
+        runtime.write_timing.metric_request_count += 1u64
+        runtime.write_timing.metric_batch_count += batch_count
+        runtime.write_timing.metric_sample_count += sample_count
+    })
 }
 
 fn handle_ready(state: view std.sync.Shared<std.sync.Mutex<RuntimeState>>) -> http.Response {
@@ -183,156 +307,138 @@ fn handle_ready(state: view std.sync.Shared<std.sync.Mutex<RuntimeState>>) -> ht
 }
 
 fn handle_write(state: view std.sync.Shared<std.sync.Mutex<RuntimeState>>, req: http.Request) -> http.Response needs { http.Client, std.sys.Clock } {
-    let response = std.sync.Shared.try_with_mutex<RuntimeState, http.Response>(state, |mut runtime: RuntimeState| -> http.Response {
-        if !runtime.ready || runtime.catalog is .None {
-            return error(503u16, "not_ready", "catalog recovery incomplete")
-        }
-        if !json_content_type(req) {
-            return error(415u16, "unsupported_media_type", "Content-Type must be application/json")
-        }
-        let raw = req.body_bytes()
-        let Some(batch) = parse_batch(raw) else {
-            return error(400u16, "invalid_request", "request body must be valid JSON batch")
-        }
-        let outcome = try {
-            marrow.engine.write_batch(runtime.config, runtime.prefix, raw, batch)?
-        } catch {
-            marrow.engine.Conflict { .. } => return error(409u16, "batch_conflict", "batch_id already committed with different content"),
-            marrow.engine.InvalidBatch { .. } => return error(400u16, "invalid_request", "batch violates write constraints"),
-            marrow.engine.Corrupt { .. } => {
-                corrupt_data(mut runtime)
-                return error(500u16, "corrupt_data", "stored batch metadata or block is corrupt")
-            },
-            std.NotFound { .. } => {
-                corrupt_data(mut runtime)
-                return error(500u16, "corrupt_data", "committed storage object is missing")
-            },
-            std.Malformed { .. } | std.json.Bad { .. } => {
-                corrupt_data(mut runtime)
-                return error(500u16, "corrupt_data", "stored batch metadata is malformed")
-            },
-            http.ClientError.Request { .. } | http.ClientError.Response { .. } | http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken | marrow.s3.StatusError { .. } => {
-                unavailable(mut runtime)
-                return error(503u16, "storage_unavailable", "object storage request failed")
-            },
-        }
-        record_write_timing(mut runtime, outcome.timing, outcome.created, outcome.result.count.to_u64())
-        let catalog_option = std.Option.take(mut runtime.catalog)
-        let Some(catalog) = catalog_option else {
-            unavailable(mut runtime)
-            return error(503u16, "not_ready", "catalog recovery incomplete")
-        }
-        runtime.catalog = Option.Some(marrow.catalog.install(move catalog, move outcome.commit))
-        http.Response.json(if outcome.created { 201u16 } else { 200u16 }, outcome.result)
-    })
-    response ?? error(429u16, "busy", "another request is active")
+    let Some(snapshot) = store_snapshot(state, "metrics") else { return error(429u16, "busy", "another request is active") }
+    defer finish_write(state, snapshot.write_claimed)
+    if !snapshot.ready || !snapshot.available { return error(503u16, "not_ready", "catalog recovery incomplete") }
+    if !json_content_type(req) { return error(415u16, "unsupported_media_type", "Content-Type must be application/json") }
+    let raw = req.body_bytes()
+    let Some(batch) = parse_batch(raw) else {
+        return error(400u16, "invalid_request", "request body must be valid JSON batch")
+    }
+    let stored_samples = batch.samples.len()
+    let outcome = try {
+        marrow.engine.write_batch(snapshot.config, snapshot.prefix, raw, batch)?
+    } catch {
+        marrow.engine.Conflict { .. } => return error(409u16, "batch_conflict", "batch_id already committed with different content"),
+        marrow.engine.InvalidBatch { .. } => return error(400u16, "invalid_request", "batch violates write constraints"),
+        marrow.engine.Corrupt { .. } => {
+            mark_corrupt(state)
+            return error(500u16, "corrupt_data", "stored batch metadata or block is corrupt")
+        },
+        std.NotFound { .. } => {
+            mark_corrupt(state)
+            return error(500u16, "corrupt_data", "committed storage object is missing")
+        },
+        std.Malformed { .. } | std.json.Bad { .. } => {
+            mark_corrupt(state)
+            return error(500u16, "corrupt_data", "stored batch metadata is malformed")
+        },
+        http.ClientError.Request { .. } | http.ClientError.Response { .. } | http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken | marrow.s3.StatusError { .. } => {
+            mark_unavailable(state)
+            return error(503u16, "storage_unavailable", "object storage request failed")
+        },
+    }
+    let Some(installed) = install_commit(state, "metrics", outcome, stored_samples) else {
+        return error(503u16, "not_ready", "catalog recovery incomplete")
+    }
+    http.Response.json(installed.status, installed.result)
 }
 
 fn handle_query(state: view std.sync.Shared<std.sync.Mutex<RuntimeState>>, req: http.Request) -> http.Response needs { http.Client, std.sys.Clock } {
-    let response = std.sync.Shared.try_with_mutex<RuntimeState, http.Response>(state, |mut runtime: RuntimeState| -> http.Response {
-        if !runtime.ready {
-            return error(503u16, "not_ready", "catalog recovery incomplete")
-        }
-        if !json_content_type(req) {
-            return error(415u16, "unsupported_media_type", "Content-Type must be application/json")
-        }
-        let raw = req.body_bytes()
-        let Some(query) = parse_query(raw) else {
-            return error(400u16, "invalid_request", "request body must be valid JSON query")
-        }
-        let signal = query.signal ?? "metrics"
-        if signal == "logs" {
-            let Some(catalog) = runtime.logs_catalog else { return error(503u16, "not_ready", "logs catalog recovery incomplete") }
-            let result = try { marrow.engine.query_logs(runtime.config, catalog, query)? } catch {
-                marrow.engine.InvalidBatch { .. } => return error(400u16, "invalid_request", "invalid logs raw query"),
-                marrow.engine.TooManyMatches { .. } => return error(413u16, "result_too_large", "query exceeds 10000 log records"),
-                marrow.engine.Corrupt { .. } | std.Malformed { .. } | std.json.Bad { .. } => {
-                    corrupt_data(mut runtime)
-                    return error(500u16, "corrupt_data", "stored logs data is corrupt")
-                },
-                std.NotFound { .. } => {
-                    corrupt_data(mut runtime)
-                    return error(500u16, "corrupt_data", "committed logs block is missing")
-                },
-                http.ClientError.Request { .. } | http.ClientError.Response { .. } | http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken | marrow.s3.StatusError { .. } => {
-                    unavailable(mut runtime)
-                    return error(503u16, "storage_unavailable", "object storage request failed")
-                },
-            }
-            return http.Response.json(200u16, result)
-        }
-        if signal == "traces" {
-            let Some(catalog) = runtime.traces_catalog else { return error(503u16, "not_ready", "traces catalog recovery incomplete") }
-            let result = try { marrow.engine.query_traces(runtime.config, catalog, query)? } catch {
-                marrow.engine.InvalidBatch { .. } => return error(400u16, "invalid_request", "invalid traces raw query"),
-                marrow.engine.TooManyMatches { .. } => return error(413u16, "result_too_large", "query exceeds 10000 spans"),
-                marrow.engine.Corrupt { .. } | std.Malformed { .. } | std.json.Bad { .. } => {
-                    corrupt_data(mut runtime)
-                    return error(500u16, "corrupt_data", "stored traces data is corrupt")
-                },
-                std.NotFound { .. } => {
-                    corrupt_data(mut runtime)
-                    return error(500u16, "corrupt_data", "committed traces block is missing")
-                },
-                http.ClientError.Request { .. } | http.ClientError.Response { .. } | http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken | marrow.s3.StatusError { .. } => {
-                    unavailable(mut runtime)
-                    return error(503u16, "storage_unavailable", "object storage request failed")
-                },
-            }
-            return http.Response.json(200u16, result)
-        }
-        if signal != "metrics" { return error(400u16, "invalid_request", "signal must be metrics, logs, or traces") }
-        let Some(catalog) = runtime.catalog else { return error(503u16, "not_ready", "metrics catalog recovery incomplete") }
-        if query.op == "raw" {
-            let result = try {
-                marrow.engine.query_raw(runtime.config, catalog, query)?
-            } catch {
-                marrow.engine.InvalidBatch { .. } => return error(400u16, "invalid_request", "query violates raw-query constraints"),
-                marrow.engine.TooManyMatches { .. } => return error(413u16, "result_too_large", "query exceeds 10000 matching samples"),
-                marrow.engine.Corrupt { .. } => {
-                    corrupt_data(mut runtime)
-                    return error(500u16, "corrupt_data", "stored telemetry block is corrupt")
-                },
-                std.NotFound { .. } => {
-                    corrupt_data(mut runtime)
-                    return error(500u16, "corrupt_data", "committed telemetry block is missing")
-                },
-                std.Malformed { .. } => {
-                    corrupt_data(mut runtime)
-                    return error(500u16, "corrupt_data", "stored telemetry block is malformed")
-                },
-                http.ClientError.Request { .. } | http.ClientError.Response { .. } | http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken | marrow.s3.StatusError { .. } => {
-                    unavailable(mut runtime)
-                    return error(503u16, "storage_unavailable", "object storage request failed")
-                },
-            }
-            return http.Response.json(200u16, result)
-        }
-        let result = try {
-            marrow.engine.query_aggregate(runtime.config, catalog, query)?
-        } catch {
-            marrow.engine.InvalidBatch { .. } => return error(400u16, "invalid_request", "query violates aggregate-query constraints"),
-            marrow.engine.NonFiniteAggregate { .. } => return error(422u16, "invalid_result", "aggregate result is not finite"),
-            marrow.engine.Corrupt { .. } => {
-                corrupt_data(mut runtime)
-                return error(500u16, "corrupt_data", "stored telemetry block is corrupt")
+    if !json_content_type(req) { return error(415u16, "unsupported_media_type", "Content-Type must be application/json") }
+    let raw = req.body_bytes()
+    let Some(query) = parse_query(raw) else {
+        return error(400u16, "invalid_request", "request body must be valid JSON query")
+    }
+    let signal = query.signal ?? "metrics"
+    if signal != "metrics" && signal != "logs" && signal != "traces" {
+        return error(400u16, "invalid_request", "signal must be metrics, logs, or traces")
+    }
+    let Some(snapshot) = query_snapshot(state, signal) else { return error(429u16, "busy", "another request is active") }
+    if !snapshot.ready { return error(503u16, "not_ready", "catalog recovery incomplete") }
+    let Some(catalog) = snapshot.catalog else { return error(503u16, "not_ready", "${signal} catalog recovery incomplete") }
+    if signal == "logs" {
+        let result = try { marrow.engine.query_logs(snapshot.config, catalog, query)? } catch {
+            marrow.engine.InvalidBatch { .. } => return error(400u16, "invalid_request", "invalid logs raw query"),
+            marrow.engine.TooManyMatches { .. } => return error(413u16, "result_too_large", "query exceeds 10000 log records"),
+            marrow.engine.Corrupt { .. } | std.Malformed { .. } | std.json.Bad { .. } => {
+                mark_corrupt(state)
+                return error(500u16, "corrupt_data", "stored logs data is corrupt")
             },
             std.NotFound { .. } => {
-                corrupt_data(mut runtime)
-                return error(500u16, "corrupt_data", "committed telemetry block is missing")
-            },
-            std.Malformed { .. } => {
-                corrupt_data(mut runtime)
-                return error(500u16, "corrupt_data", "stored telemetry block is malformed")
+                mark_corrupt(state)
+                return error(500u16, "corrupt_data", "committed logs block is missing")
             },
             http.ClientError.Request { .. } | http.ClientError.Response { .. } | http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken | marrow.s3.StatusError { .. } => {
-                unavailable(mut runtime)
+                mark_unavailable(state)
                 return error(503u16, "storage_unavailable", "object storage request failed")
             },
         }
-        http.Response.json(200u16, result)
-    })
-    response ?? error(429u16, "busy", "another request is active")
+        return http.Response.json(200u16, result)
+    }
+    if signal == "traces" {
+        let result = try { marrow.engine.query_traces(snapshot.config, catalog, query)? } catch {
+            marrow.engine.InvalidBatch { .. } => return error(400u16, "invalid_request", "invalid traces raw query"),
+            marrow.engine.TooManyMatches { .. } => return error(413u16, "result_too_large", "query exceeds 10000 spans"),
+            marrow.engine.Corrupt { .. } | std.Malformed { .. } | std.json.Bad { .. } => {
+                mark_corrupt(state)
+                return error(500u16, "corrupt_data", "stored traces data is corrupt")
+            },
+            std.NotFound { .. } => {
+                mark_corrupt(state)
+                return error(500u16, "corrupt_data", "committed traces block is missing")
+            },
+            http.ClientError.Request { .. } | http.ClientError.Response { .. } | http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken | marrow.s3.StatusError { .. } => {
+                mark_unavailable(state)
+                return error(503u16, "storage_unavailable", "object storage request failed")
+            },
+        }
+        return http.Response.json(200u16, result)
+    }
+    if query.op == "raw" {
+        let result = try { marrow.engine.query_raw(snapshot.config, catalog, query)? } catch {
+            marrow.engine.InvalidBatch { .. } => return error(400u16, "invalid_request", "query violates raw-query constraints"),
+            marrow.engine.TooManyMatches { .. } => return error(413u16, "result_too_large", "query exceeds 10000 matching samples"),
+            marrow.engine.Corrupt { .. } => {
+                mark_corrupt(state)
+                return error(500u16, "corrupt_data", "stored telemetry block is corrupt")
+            },
+            std.NotFound { .. } => {
+                mark_corrupt(state)
+                return error(500u16, "corrupt_data", "committed telemetry block is missing")
+            },
+            std.Malformed { .. } => {
+                mark_corrupt(state)
+                return error(500u16, "corrupt_data", "stored telemetry block is malformed")
+            },
+            http.ClientError.Request { .. } | http.ClientError.Response { .. } | http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken | marrow.s3.StatusError { .. } => {
+                mark_unavailable(state)
+                return error(503u16, "storage_unavailable", "object storage request failed")
+            },
+        }
+        return http.Response.json(200u16, result)
+    }
+    let result = try { marrow.engine.query_aggregate(snapshot.config, catalog, query)? } catch {
+        marrow.engine.InvalidBatch { .. } => return error(400u16, "invalid_request", "query violates aggregate-query constraints"),
+        marrow.engine.NonFiniteAggregate { .. } => return error(422u16, "invalid_result", "aggregate result is not finite"),
+        marrow.engine.Corrupt { .. } => {
+            mark_corrupt(state)
+            return error(500u16, "corrupt_data", "stored telemetry block is corrupt")
+        },
+        std.NotFound { .. } => {
+            mark_corrupt(state)
+            return error(500u16, "corrupt_data", "committed telemetry block is missing")
+        },
+        std.Malformed { .. } => {
+            mark_corrupt(state)
+            return error(500u16, "corrupt_data", "stored telemetry block is malformed")
+        },
+        http.ClientError.Request { .. } | http.ClientError.Response { .. } | http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken | marrow.s3.StatusError { .. } => {
+            mark_unavailable(state)
+            return error(503u16, "storage_unavailable", "object storage request failed")
+        },
+    }
+    http.Response.json(200u16, result)
 }
 
 const MAX_OTLP_WRITE_SAMPLES: u64 = 10000u64
@@ -361,156 +467,141 @@ fn group_metric_samples(metrics: Vec<marrow.otlp.MetricBatch>) -> Vec<marrow.otl
 }
 
 fn handle_metrics(state: view std.sync.Shared<std.sync.Mutex<RuntimeState>>, req: http.Request) -> http.Response needs { http.Client, std.sys.Clock } {
-    let response = std.sync.Shared.try_with_mutex<RuntimeState, http.Response>(state, |mut runtime: RuntimeState| -> http.Response {
-        if !runtime.ready || runtime.catalog is .None {
+    let Some(snapshot) = store_snapshot(state, "metrics") else { return error(429u16, "busy", "another request is active") }
+    defer finish_write(state, snapshot.write_claimed)
+    if !snapshot.ready || !snapshot.available { return error(503u16, "not_ready", "catalog recovery incomplete") }
+    let raw = req.body_bytes()
+    if raw.len() == 0u64 { return http.Response.status(400u16) }
+    if !protobuf_content_type(req) { return http.Response.status(415u16) }
+    let decoded: Option<Vec<marrow.otlp.MetricBatch>> = try {
+        Option.Some(marrow.otlp.decode_request(raw)?)
+    } catch {
+        proto.Error { at, fault: _ } => return http.Response.text(400u16, "invalid OTLP protobuf at byte ${at}"),
+        marrow.otlp.UnsupportedMetricType { .. } => return error(400u16, "unsupported_metric_type", "only OTLP gauge metrics are supported; request not stored"),
+    }
+    let Some(metrics) = decoded else { return http.Response.text(400u16, "no supported gauge points") }
+    let source_batch_count = metrics.len()
+    let source_sample_count = 0u64
+    for metric_index in 0u64..metrics.len() { source_sample_count += metrics[metric_index].samples.len() }
+    record_metric_request(state, source_batch_count, source_sample_count)
+    let grouped_metrics = group_metric_samples(metrics)
+    let digest = std.enc.hex_str(std.crypto.sha256(raw))
+    for i in 0u64..grouped_metrics.len() {
+        let source = grouped_metrics[i]
+        let stored_samples = source.samples.len()
+        let batch = marrow.model.Batch {
+            batch_id: "otlp-${digest[0..40]}-$i"
+            metric: source.name.clone()
+            samples: source.samples.clone()
+        }
+        let body = std.bytes.of_str(std.json.encode(batch))
+        let outcome = try {
+            marrow.engine.write_batch(copy_config(snapshot.config), snapshot.prefix, body.view_of(), batch)?
+        } catch {
+            marrow.engine.Conflict { .. } => return error(409u16, "batch_conflict", "OTLP request conflicts with existing batch"),
+            marrow.engine.InvalidBatch { .. } => return error(400u16, "invalid_request", "OTLP gauge batch violates Marrow constraints"),
+            marrow.engine.Corrupt { .. } | std.NotFound { .. } | std.Malformed { .. } | std.json.Bad { .. } => {
+                mark_corrupt(state)
+                return error(500u16, "corrupt_data", "stored telemetry data is corrupt")
+            },
+            http.ClientError.Request { .. } | http.ClientError.Response { .. } | http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken | marrow.s3.StatusError { .. } => {
+                mark_unavailable(state)
+                return error(503u16, "storage_unavailable", "object storage request failed")
+            },
+        }
+        let Some(_installed) = install_commit(state, "metrics", outcome, stored_samples) else {
             return error(503u16, "not_ready", "catalog recovery incomplete")
         }
-        let raw = req.body_bytes()
-        if raw.len() == 0u64 { return http.Response.status(400u16) }
-        if !protobuf_content_type(req) { return http.Response.status(415u16) }
-        let decoded: Option<Vec<marrow.otlp.MetricBatch>> = try {
-            Option.Some(marrow.otlp.decode_request(raw)?)
-        } catch {
-            proto.Error { at, fault: _ } => return http.Response.text(400u16, "invalid OTLP protobuf at byte ${at}"),
-            marrow.otlp.UnsupportedMetricType { .. } => return error(400u16, "unsupported_metric_type", "only OTLP gauge metrics are supported; request not stored"),
-        }
-        let Some(metrics) = decoded else { return http.Response.text(400u16, "no supported gauge points") }
-        runtime.write_timing.metric_request_count += 1u64
-        runtime.write_timing.metric_batch_count += metrics.len()
-        for metric_index in 0u64..metrics.len() { runtime.write_timing.metric_sample_count += metrics[metric_index].samples.len() }
-        let grouped_metrics = group_metric_samples(metrics)
-        let digest = std.enc.hex_str(std.crypto.sha256(raw))
-        for i in 0u64..grouped_metrics.len() {
-            let source = grouped_metrics[i]
-            let batch = marrow.model.Batch {
-                batch_id: "otlp-${digest[0..40]}-$i"
-                metric: source.name.clone()
-                samples: source.samples.clone()
-            }
-            let body = std.bytes.of_str(std.json.encode(batch))
-            let outcome = try {
-                marrow.engine.write_batch(runtime.config, runtime.prefix, body.view_of(), batch)?
-            } catch {
-                marrow.engine.Conflict { .. } => return error(409u16, "batch_conflict", "OTLP request conflicts with existing batch"),
-                marrow.engine.InvalidBatch { .. } => return error(400u16, "invalid_request", "OTLP gauge batch violates Marrow constraints"),
-                marrow.engine.Corrupt { .. } | std.NotFound { .. } | std.Malformed { .. } | std.json.Bad { .. } => {
-                    corrupt_data(mut runtime)
-                    return error(500u16, "corrupt_data", "stored telemetry data is corrupt")
-                },
-                http.ClientError.Request { .. } | http.ClientError.Response { .. } | http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken | marrow.s3.StatusError { .. } => {
-                    unavailable(mut runtime)
-                    return error(503u16, "storage_unavailable", "object storage request failed")
-                },
-            }
-            record_write_timing(mut runtime, outcome.timing, outcome.created, outcome.result.count.to_u64())
-            let catalog_option = std.Option.take(mut runtime.catalog)
-            let Some(catalog) = catalog_option else {
-                unavailable(mut runtime)
-                return error(503u16, "not_ready", "catalog recovery incomplete")
-            }
-            runtime.catalog = Option.Some(marrow.catalog.install(move catalog, move outcome.commit))
-        }
-        http.Response.bytes(200u16, Vec.new<u8>()).with_content_type("application/x-protobuf")
-    })
-    response ?? error(429u16, "busy", "another request is active")
+    }
+    http.Response.bytes(200u16, Vec.new<u8>()).with_content_type("application/x-protobuf")
 }
 
 fn handle_logs(state: view std.sync.Shared<std.sync.Mutex<RuntimeState>>, req: http.Request) -> http.Response needs { http.Client, std.sys.Clock } {
-    let response = std.sync.Shared.try_with_mutex<RuntimeState, http.Response>(state, |mut runtime: RuntimeState| -> http.Response {
-        if !runtime.ready || runtime.logs_catalog is .None { return error(503u16, "not_ready", "catalog recovery incomplete") }
-        let raw = req.body_bytes()
-        if raw.len() == 0u64 { return http.Response.status(400u16) }
-        if !protobuf_content_type(req) { return http.Response.status(415u16) }
-        let records: Option<Vec<marrow.model.LogRecord>> = try {
-            Option.Some(marrow.otlp_logs.decode_request(raw)?)
-        } catch {
-            proto.Error { at, fault: _ } => return http.Response.text(400u16, "invalid OTLP logs protobuf at byte ${at}"),
-        }
-        let Some(records) = records else { return http.Response.text(400u16, "invalid OTLP logs request") }
-        if records.is_empty() || records.len() > 50000u64 { return http.Response.text(400u16, "OTLP logs request has no supported records or exceeds record limit") }
-        let min_ms = records[0].time_ms
-        let max_ms = records[0].time_ms
-        for record in records {
-            if record.time_ms < min_ms { min_ms = record.time_ms }
-            if record.time_ms > max_ms { max_ms = record.time_ms }
-        }
-        let count = records.len().to_u32()
-        let encoded = try { marrow.log_codec.encode(records)? } catch { std.Malformed { .. } => return error(400u16, "invalid_request", "OTLP logs block exceeds supported constraints") }
-        let digest = std.enc.hex_str(std.crypto.sha256(raw))
-        let batch_id = "otlp-${digest[0..40]}"
-        let outcome = try {
-            marrow.engine.write_encoded(runtime.config, runtime.logs_prefix, raw, batch_id, "logs", min_ms, max_ms, count, encoded)?
-        } catch {
-            marrow.engine.Conflict { .. } => return error(409u16, "batch_conflict", "OTLP logs request conflicts with existing batch"),
-            marrow.engine.InvalidBatch { .. } => return error(400u16, "invalid_request", "OTLP logs batch violates Marrow constraints"),
-            marrow.engine.Corrupt { .. } | std.NotFound { .. } | std.Malformed { .. } | std.json.Bad { .. } => {
-                corrupt_data(mut runtime)
-                return error(500u16, "corrupt_data", "stored logs data is corrupt")
-            },
-            http.ClientError.Request { .. } | http.ClientError.Response { .. } | http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken | marrow.s3.StatusError { .. } => {
-                unavailable(mut runtime)
-                return error(503u16, "storage_unavailable", "object storage request failed")
-            },
-        }
-        record_write_timing(mut runtime, outcome.timing, outcome.created, 0u64)
-        let catalog_option = std.Option.take(mut runtime.logs_catalog)
-        let Some(catalog) = catalog_option else {
-            unavailable(mut runtime)
-            return error(503u16, "not_ready", "logs catalog recovery incomplete")
-        }
-        runtime.logs_catalog = Option.Some(marrow.catalog.install(move catalog, move outcome.commit))
-        http.Response.bytes(200u16, Vec.new<u8>()).with_content_type("application/x-protobuf")
-    })
-    response ?? error(429u16, "busy", "another request is active")
+    let Some(snapshot) = store_snapshot(state, "logs") else { return error(429u16, "busy", "another request is active") }
+    defer finish_write(state, snapshot.write_claimed)
+    if !snapshot.ready || !snapshot.available { return error(503u16, "not_ready", "catalog recovery incomplete") }
+    let raw = req.body_bytes()
+    if raw.len() == 0u64 { return http.Response.status(400u16) }
+    if !protobuf_content_type(req) { return http.Response.status(415u16) }
+    let records: Option<Vec<marrow.model.LogRecord>> = try {
+        Option.Some(marrow.otlp_logs.decode_request(raw)?)
+    } catch {
+        proto.Error { at, fault: _ } => return http.Response.text(400u16, "invalid OTLP logs protobuf at byte ${at}"),
+    }
+    let Some(records) = records else { return http.Response.text(400u16, "invalid OTLP logs request") }
+    if records.is_empty() || records.len() > 50000u64 { return http.Response.text(400u16, "OTLP logs request has no supported records or exceeds record limit") }
+    let min_ms = records[0].time_ms
+    let max_ms = records[0].time_ms
+    for record in records {
+        if record.time_ms < min_ms { min_ms = record.time_ms }
+        if record.time_ms > max_ms { max_ms = record.time_ms }
+    }
+    let count = records.len().to_u32()
+    let encoded = try { marrow.log_codec.encode(records)? } catch { std.Malformed { .. } => return error(400u16, "invalid_request", "OTLP logs block exceeds supported constraints") }
+    let digest = std.enc.hex_str(std.crypto.sha256(raw))
+    let batch_id = "otlp-${digest[0..40]}"
+    let outcome = try {
+        marrow.engine.write_encoded(copy_config(snapshot.config), snapshot.prefix, raw, batch_id, "logs", min_ms, max_ms, count, encoded)?
+    } catch {
+        marrow.engine.Conflict { .. } => return error(409u16, "batch_conflict", "OTLP logs request conflicts with existing batch"),
+        marrow.engine.InvalidBatch { .. } => return error(400u16, "invalid_request", "OTLP logs batch violates Marrow constraints"),
+        marrow.engine.Corrupt { .. } | std.NotFound { .. } | std.Malformed { .. } | std.json.Bad { .. } => {
+            mark_corrupt(state)
+            return error(500u16, "corrupt_data", "stored logs data is corrupt")
+        },
+        http.ClientError.Request { .. } | http.ClientError.Response { .. } | http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken | marrow.s3.StatusError { .. } => {
+            mark_unavailable(state)
+            return error(503u16, "storage_unavailable", "object storage request failed")
+        },
+    }
+    let Some(_installed) = install_commit(state, "logs", outcome, 0u64) else {
+        return error(503u16, "not_ready", "logs catalog recovery incomplete")
+    }
+    http.Response.bytes(200u16, Vec.new<u8>()).with_content_type("application/x-protobuf")
 }
 
 fn handle_traces(state: view std.sync.Shared<std.sync.Mutex<RuntimeState>>, req: http.Request) -> http.Response needs { http.Client, std.sys.Clock } {
-    let response = std.sync.Shared.try_with_mutex<RuntimeState, http.Response>(state, |mut runtime: RuntimeState| -> http.Response {
-        if !runtime.ready || runtime.traces_catalog is .None { return error(503u16, "not_ready", "catalog recovery incomplete") }
-        let raw = req.body_bytes()
-        if raw.len() == 0u64 { return http.Response.status(400u16) }
-        if !protobuf_content_type(req) { return http.Response.status(415u16) }
-        let records: Option<Vec<marrow.model.SpanRecord>> = try {
-            Option.Some(marrow.otlp_traces.decode_request(raw)?)
-        } catch {
-            proto.Error { at, fault: _ } => return http.Response.text(400u16, "invalid OTLP traces protobuf at byte ${at}"),
-        }
-        let Some(records) = records else { return http.Response.text(400u16, "invalid OTLP traces request") }
-        if records.is_empty() || records.len() > 50000u64 { return http.Response.text(400u16, "OTLP traces request has no supported spans or exceeds record limit") }
-        let min_ms = records[0].start_ms
-        let max_ms = records[0].start_ms
-        for record in records {
-            if record.start_ms < min_ms { min_ms = record.start_ms }
-            if record.start_ms > max_ms { max_ms = record.start_ms }
-        }
-        let count = records.len().to_u32()
-        let encoded = try { marrow.trace_codec.encode(records)? } catch { std.Malformed { .. } => return error(400u16, "invalid_request", "OTLP traces block exceeds supported constraints") }
-        let digest = std.enc.hex_str(std.crypto.sha256(raw))
-        let batch_id = "otlp-${digest[0..40]}"
-        let outcome = try {
-            marrow.engine.write_encoded(runtime.config, runtime.traces_prefix, raw, batch_id, "traces", min_ms, max_ms, count, encoded)?
-        } catch {
-            marrow.engine.Conflict { .. } => return error(409u16, "batch_conflict", "OTLP traces request conflicts with existing batch"),
-            marrow.engine.InvalidBatch { .. } => return error(400u16, "invalid_request", "OTLP traces batch violates Marrow constraints"),
-            marrow.engine.Corrupt { .. } | std.NotFound { .. } | std.Malformed { .. } | std.json.Bad { .. } => {
-                corrupt_data(mut runtime)
-                return error(500u16, "corrupt_data", "stored traces data is corrupt")
-            },
-            http.ClientError.Request { .. } | http.ClientError.Response { .. } | http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken | marrow.s3.StatusError { .. } => {
-                unavailable(mut runtime)
-                return error(503u16, "storage_unavailable", "object storage request failed")
-            },
-        }
-        record_write_timing(mut runtime, outcome.timing, outcome.created, 0u64)
-        let catalog_option = std.Option.take(mut runtime.traces_catalog)
-        let Some(catalog) = catalog_option else {
-            unavailable(mut runtime)
-            return error(503u16, "not_ready", "traces catalog recovery incomplete")
-        }
-        runtime.traces_catalog = Option.Some(marrow.catalog.install(move catalog, move outcome.commit))
-        http.Response.bytes(200u16, Vec.new<u8>()).with_content_type("application/x-protobuf")
-    })
-    response ?? error(429u16, "busy", "another request is active")
+    let Some(snapshot) = store_snapshot(state, "traces") else { return error(429u16, "busy", "another request is active") }
+    defer finish_write(state, snapshot.write_claimed)
+    if !snapshot.ready || !snapshot.available { return error(503u16, "not_ready", "catalog recovery incomplete") }
+    let raw = req.body_bytes()
+    if raw.len() == 0u64 { return http.Response.status(400u16) }
+    if !protobuf_content_type(req) { return http.Response.status(415u16) }
+    let records: Option<Vec<marrow.model.SpanRecord>> = try {
+        Option.Some(marrow.otlp_traces.decode_request(raw)?)
+    } catch {
+        proto.Error { at, fault: _ } => return http.Response.text(400u16, "invalid OTLP traces protobuf at byte ${at}"),
+    }
+    let Some(records) = records else { return http.Response.text(400u16, "invalid OTLP traces request") }
+    if records.is_empty() || records.len() > 50000u64 { return http.Response.text(400u16, "OTLP traces request has no supported spans or exceeds record limit") }
+    let min_ms = records[0].start_ms
+    let max_ms = records[0].start_ms
+    for record in records {
+        if record.start_ms < min_ms { min_ms = record.start_ms }
+        if record.start_ms > max_ms { max_ms = record.start_ms }
+    }
+    let count = records.len().to_u32()
+    let encoded = try { marrow.trace_codec.encode(records)? } catch { std.Malformed { .. } => return error(400u16, "invalid_request", "OTLP traces block exceeds supported constraints") }
+    let digest = std.enc.hex_str(std.crypto.sha256(raw))
+    let batch_id = "otlp-${digest[0..40]}"
+    let outcome = try {
+        marrow.engine.write_encoded(copy_config(snapshot.config), snapshot.prefix, raw, batch_id, "traces", min_ms, max_ms, count, encoded)?
+    } catch {
+        marrow.engine.Conflict { .. } => return error(409u16, "batch_conflict", "OTLP traces request conflicts with existing batch"),
+        marrow.engine.InvalidBatch { .. } => return error(400u16, "invalid_request", "OTLP traces batch violates Marrow constraints"),
+        marrow.engine.Corrupt { .. } | std.NotFound { .. } | std.Malformed { .. } | std.json.Bad { .. } => {
+            mark_corrupt(state)
+            return error(500u16, "corrupt_data", "stored traces data is corrupt")
+        },
+        http.ClientError.Request { .. } | http.ClientError.Response { .. } | http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken | marrow.s3.StatusError { .. } => {
+            mark_unavailable(state)
+            return error(503u16, "storage_unavailable", "object storage request failed")
+        },
+    }
+    let Some(_installed) = install_commit(state, "traces", outcome, 0u64) else {
+        return error(503u16, "not_ready", "traces catalog recovery incomplete")
+    }
+    http.Response.bytes(200u16, Vec.new<u8>()).with_content_type("application/x-protobuf")
 }
 
 fn protobuf_content_type(req: http.Request) -> bool {

@@ -61,6 +61,22 @@ python3 -c 'import json,sys; r=json.load(open(sys.argv[1])); assert r == {"count
 status=$(curl -sS -o "$work/avg.json" -w '%{http_code}' -H 'Content-Type: application/json' --data-binary "@$repo_root/tests/fixtures/query-avg.json" "http://127.0.0.1:$port/v1/query")
 [[ "$status" == 200 ]]
 python3 -c 'import json,sys; r=json.load(open(sys.argv[1])); assert r == {"count":2,"value":2.5}, r' "$work/avg.json"
+parallel_token="parallel-$(date +%s)-$$"
+parallel_metric="$parallel_token.metric"
+sed "s/batch-001/${parallel_token}-a/; s/demo.gauge/$parallel_metric/" "$write" >"$work/parallel-a.json"
+sed "s/batch-001/${parallel_token}-b/; s/demo.gauge/$parallel_metric/" "$write" >"$work/parallel-b.json"
+curl -sS -o "$work/parallel-a-response.json" -w '%{http_code}' -H 'Content-Type: application/json' --data-binary "@$work/parallel-a.json" "http://127.0.0.1:$port/v1/write" >"$work/parallel-a.status" &
+parallel_a_pid=$!
+curl -sS -o "$work/parallel-b-response.json" -w '%{http_code}' -H 'Content-Type: application/json' --data-binary "@$work/parallel-b.json" "http://127.0.0.1:$port/v1/write" >"$work/parallel-b.status" &
+parallel_b_pid=$!
+wait "$parallel_a_pid"
+wait "$parallel_b_pid"
+[[ "$(<"$work/parallel-a.status")" == 201 ]]
+[[ "$(<"$work/parallel-b.status")" == 201 ]]
+printf '{"metric":"%s","labels":{},"start_ms":0,"end_ms":5000,"op":"raw"}' "$parallel_metric" >"$work/parallel-query.json"
+status=$(curl -sS -o "$work/parallel-query-response.json" -w '%{http_code}' -H 'Content-Type: application/json' --data-binary "@$work/parallel-query.json" "http://127.0.0.1:$port/v1/query")
+[[ "$status" == 200 ]]
+python3 -c 'import json,sys; rows=json.load(open(sys.argv[1]))["samples"]; assert len(rows) == 6, rows' "$work/parallel-query-response.json"
 status=$(curl -sS -o "$work/unsupported.json" -w '%{http_code}' -H 'Content-Type: text/plain' --data-binary '{}' "http://127.0.0.1:$port/v1/write")
 [[ "$status" == 415 ]]
 status=$(curl -sS -o "$work/malformed.json" -w '%{http_code}' -H 'Content-Type: application/json' --data-binary '{' "http://127.0.0.1:$port/v1/query")
