@@ -73,6 +73,8 @@ Queries return generated metrics, log records, and spans read from Silo after co
 
 Run `./benchmark.sh [points-per-run] [measured-runs] [batch-size]`. Script separates Marrow's S3 stage timings from CPU/RSS, checks generator errors and Marrow-side 429s, and verifies stored sample rows on both Marrow and VictoriaMetrics before accepting throughput rows. VictoriaMetrics 429 count comes from visible telemetrygen log entries; keep this distinction in comparisons. Artifacts land under `.benchmark/<run-id>/`.
 
+A local query-path microbenchmark used one MRW1 block with 10,000 raw samples in descending timestamp order and seven alternating API queries per version. Median end-to-end query time fell from 454 ms at `a0fb2f5` to 10.6 ms with the scan/sort changes (42.9×); every response contained the expected 10,000 ordered rows. Timing includes local Silo GET, checksum, decode/filter, sort, JSON serialization, and transfer. Synthetic single-block result; not a general throughput claim.
+
 ## Development
 
 Blood toolchain pin lives in `package.blood`; dependencies are pinned in `package.lock`.

@@ -74,7 +74,7 @@ Verify length and checksum before decoding. Reject unsupported versions, invalid
 
 ## Read path
 
-Look up the metric in RAM. Skip blocks with max_ms < start_ms or min_ms >= end_ms. Fetch each candidate once in batch ID order, verify it, select matching series IDs from the dictionary and scan rows in order. Reduce aggregates incrementally. For raw reads retain only matching row references plus required dictionaries up to the result limit. Release unrelated block memory after each scan.
+Look up the metric in RAM. Skip blocks with max_ms < start_ms or min_ms >= end_ms. Fetch each candidate once in batch ID order and verify it. For MRW1 blocks, decode columnar arrays, match each label dictionary once, then scan timestamps and values directly; aggregate reads avoid materializing a sample and label map per row. Raw reads materialize only matching samples and sort collected hits once by timestamp, batch ID, and row position. Logs and traces also collect matches and sort once. Enforce the 10,000-result limit and release each block after scanning.
 
 The selective benchmark should fetch one block and zero commit objects after startup. A disjoint range should fetch nothing. Count remote calls and bytes to expose read amplification. Recovery costs one metadata GET per batch plus listing pages. Measure this before adding catalog snapshots.
 
